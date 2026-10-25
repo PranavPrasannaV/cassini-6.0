@@ -1,17 +1,17 @@
-"""Pick hard positions from Saturn's games against Stockfish, for Stockfish to label.
+"""Pick hard positions from Cassini's games against Stockfish, for Stockfish to label.
 
     python c4_positions.py --pgn DIR [DIR ...] --reserved gm/infra/reserved_openings.json --out POS.json [--per-game 8]
         [--exclude LIST.json ...]
 
-Reads games of Saturn (PGN player name not starting with "sf" / "devre") against Stockfish. Dropped: games whose 16
+Reads games of Cassini (PGN player name not starting with "sf" / "devre") against Stockfish. Dropped: games whose 16
 book plies are one of the reserved openings (8moves_v3 1-100, reserved_openings.json, held out for evaluation
 matches), duplicates (same moves), and with --exclude, games starting in an opening from further lists of the same
 format (e.g. infra/measure_openings.json = 8moves_v3 101-350, the openings used for measurement matches). Per game,
 up to PER_GAME positions after the book (ply >= 17) with >= 7 men, not finished, are sampled without replacement
 with weight
-  1 + 2 [Stockfish's and Saturn's evals of the position differ by > 1 pawn]  (each engine's last reported eval,
-      from its PGN comment, turned to the side to move's view: Saturn's mistakes that Stockfish saw)
-    + 2 [the position is in a lost game's loss window: the 24 plies before Stockfish's eval for Saturn first falls
+  1 + 2 [Stockfish's and Cassini's evals of the position differ by > 1 pawn]  (each engine's last reported eval,
+      from its PGN comment, turned to the side to move's view: Cassini's mistakes that Stockfish saw)
+    + 2 [the position is in a lost game's loss window: the 24 plies before Stockfish's eval for Cassini first falls
       below -1.5]
 Seeded, so every labelling node gets the same list. Output: [{fen, game, ply, src, weight, ours_white, result, plies}]
 (plies = the game's length, c4_pack.py's moves-left target).

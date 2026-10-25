@@ -1,6 +1,6 @@
 
 """
-UCI (Universal Chess Interface) front end for Saturn v3, for use with CuteChess,
+UCI (Universal Chess Interface) front end for Cassini v3, for use with CuteChess,
 Lichess bot accounts, Arena / Fritz or any other UCI GUI, or by hand.
 
 Usage:
@@ -30,8 +30,8 @@ from geometric import GeometricNavigator, load_advantage_vectors
 from move_selector import MoveSelector
 
 
-ENGINE_NAME = "Saturn v3"
-ENGINE_AUTHOR = "Saturn Team"
+ENGINE_NAME = "Cassini v3"
+ENGINE_AUTHOR = "Cassini Team"
 
 
 class UCIEngine:

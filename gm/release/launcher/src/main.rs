@@ -1,5 +1,5 @@
-//! saturn.exe: an .exe entry point for GUIs that accept nothing else (Fritz, ChessBase). It runs
-//! `python\python.exe -u saturn.py` from its own folder, whatever the working directory, with the GUI's stdin,
+//! cassini.exe: an .exe entry point for GUIs that accept nothing else (Fritz, ChessBase). It runs
+//! `python\python.exe -u cassini.py` from its own folder, whatever the working directory, with the GUI's stdin,
 //! stdout and stderr inherited, and returns its exit code. On Windows the child goes into a job object with
 //! KILL_ON_JOB_CLOSE, so a GUI that kills this process also kills Python (otherwise it would keep the GPU).
 use std::env;
@@ -67,10 +67,10 @@ mod job {
 }
 
 fn main() {
-    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("saturn.exe"));
+    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("cassini.exe"));
     let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
     let py = if cfg!(windows) { dir.join("python").join("python.exe") } else { dir.join("python").join("bin").join("python3") };
-    let script = dir.join("saturn.py");
+    let script = dir.join("cassini.py");
     let mut cmd = Command::new(&py);
     cmd.arg("-u").arg("-X").arg("utf8").arg(&script).args(env::args_os().skip(1)).current_dir(&dir);
     match cmd.spawn() {

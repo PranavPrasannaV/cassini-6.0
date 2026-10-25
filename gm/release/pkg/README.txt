@@ -1,4 +1,4 @@
-Saturn 6.0
+Cassini 6.0
 ==========
 
 A UCI chess engine for NVIDIA GPUs: Monte-Carlo tree search (PUCT) guided by a 188-million-parameter
@@ -33,7 +33,7 @@ Quick start
 1. Unzip the folder anywhere. A path with only ASCII characters is safest.
 2. Run selftest.bat. It starts the engine as a GUI would and prints the GPU it found, the start-up time
    and a few moves. It ends with "SELFTEST PASSED".
-3. In your GUI (Cute Chess, Banksia, Arena, fastchess, ...) add saturn.exe as a UCI engine.
+3. In your GUI (Cute Chess, Banksia, Arena, fastchess, ...) add cassini.exe as a UCI engine.
 
 "uciok" comes at once. The network loads and warms up at the first "isready". That took about 5 seconds
 on an A100 under Linux. The first start after unzipping can take longer while Windows caches the files,
@@ -42,7 +42,7 @@ so if your GUI has an engine start-up timeout, give it at least 60 seconds.
 
 UCI options
 -----------
-  WeightsFile    The network file. Default: weights\saturn-v6-1200000.pt
+  WeightsFile    The network file. Default: weights\cassini-v6-1200000.pt
   SyzygyPath     A Syzygy tablebase directory, or a ;-separated list (the first existing directory is
                  used). With 5 pieces or fewer on the board, the root move comes from the tables.
   Device         auto (default: the first CUDA GPU, else the CPU), cuda, cuda:1, ..., cpu
@@ -114,8 +114,8 @@ How it was made
 
 Files
 -----
-  saturn.exe             the engine: a launcher that runs the bundled Python with saturn.py
-  saturn.py              the UCI front end
+  cassini.exe             the engine: a launcher that runs the bundled Python with cassini.py
+  cassini.py              the UCI front end
   src\                   the engine's complete source code: Python (src\gm, src\engine), the Rust core
                          (src\core_rs) and the launcher (src\launcher)
   weights\               the network

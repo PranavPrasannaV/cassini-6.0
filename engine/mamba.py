@@ -1,6 +1,6 @@
 
 """
-Mamba-3 style selective SSM in plain PyTorch, used by Saturn's Eval and Search networks.
+Mamba-3 style selective SSM in plain PyTorch, used by Cassini's Eval and Search networks.
 
 Differences from Mamba-1:
   1. exponential-trapezoidal discretization (second order)

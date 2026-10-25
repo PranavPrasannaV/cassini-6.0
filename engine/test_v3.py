@@ -1,5 +1,5 @@
 """
-Saturn v3 end-to-end integration test (CPU, tiny configs).
+Cassini v3 end-to-end integration test (CPU, tiny configs).
 
 Run:  python test_v3.py
 Covers the action-value head, O(1) step inference, cached line eval, MCTS
@@ -29,7 +29,7 @@ def test(name, cond, detail=""):
         FAIL += 1; print(f"  [FAIL] {name} -- {detail}")
 
 torch.manual_seed(0)
-print("=" * 64 + "\nSaturn v3 - Integration Tests\n" + "=" * 64)
+print("=" * 64 + "\nCassini v3 - Integration Tests\n" + "=" * 64)
 
 vocab = encoder.vocab_size() + 100
 cfg = MambaConfig(d_model=48, n_layer=3, d_state=8, mimo_p=2, vocab_size=vocab)

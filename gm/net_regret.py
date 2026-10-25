@@ -1,8 +1,8 @@
-"""Raw-net move quality on positions from Saturn's own games.
+"""Raw-net move quality on positions from Cassini's own games.
 
 A validation set from the training distribution (ChessBench positions) cannot show how a net does where the engine
 actually plays. This scores each checkpoint's raw heads, no search, on a relabel-format file whose every legal move
-carries a Stockfish 19 win label (lwlabel: the stretches of Saturn's games against Stockfish where it lost ground,
+carries a Stockfish 19 win label (lwlabel: the stretches of Cassini's games against Stockfish where it lost ground,
 openings 101 and up, results/lw/rl_TAG.json):
   pol   regret of the policy's top move (Stockfish's best win minus the chosen move's win)
   q     regret of the Q head's best move

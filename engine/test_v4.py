@@ -1,5 +1,5 @@
 """
-Saturn v4 (MARS) integration tests on CPU with tiny configs.
+Cassini v4 (MARS) integration tests on CPU with tiny configs.
 
 Run:  python test_v4.py
 Covers the negative-eigenvalue tracking channels, the bidirectional Eval backbone, the value-equivalent
@@ -26,7 +26,7 @@ def test(name, cond, detail=""):
     else: FAIL += 1; print(f"  [FAIL] {name} -- {detail}")
 
 torch.manual_seed(0); np.random.seed(0); random.seed(0)
-print("=" * 64 + "\nSaturn v4 (MARS) - Integration Tests\n" + "=" * 64)
+print("=" * 64 + "\nCassini v4 (MARS) - Integration Tests\n" + "=" * 64)
 vocab = encoder.vocab_size() + 100
 
 print("\n[1] Backbone upgrades")

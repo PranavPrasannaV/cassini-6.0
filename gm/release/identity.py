@@ -1,11 +1,11 @@
-"""Check the shipped UCI entry (saturn.py, compile off) against the match engine (puct_rs.py).
+"""Check the shipped UCI entry (cassini.py, compile off) against the match engine (puct_rs.py).
 
 Positions: our side to move in the engine's own games against Stockfish (plies 16+, more than one legal move). Each
 engine runs as a UCI process, gets `ucinewgame`, `position fen F`, `go` (no limits = 4,000 visits through Clock v1, as
 puct_rs.py with --timed) for every position in the same order (the evaluation cache then holds the same entries for
 both):
   A  gm/puct_rs.py with the puctrsrctnzw flags minus --compile (eager forward in CUDA graphs: the shipped evaluator)
-  B  gm/release/saturn.py with the release weights (bf16 Linears, tensors-only file)
+  B  gm/release/cassini.py with the release weights (bf16 Linears, tensors-only file)
   C  gm/puct_rs.py with the puctrsrctnzw flags exactly (torch.compile on: the engine used in matches)
 Expected: A == B on every move and score (same code path, bitwise-equal evaluator outputs, export_weights.py); C vs A =
 the agreement rate between compiled and eager evaluation (bf16 rounding), and each engine's evaluation rate.
@@ -105,7 +105,7 @@ def main():
             "--reuse", "--togo", "20", "--nncache", "300000"]
     engines = {
         "A_match_eager": (base, ()),
-        "B_release": ([sys.executable, "-u", os.path.join(HERE, "saturn.py")],
+        "B_release": ([sys.executable, "-u", os.path.join(HERE, "cassini.py")],
                       (("WeightsFile", a.weights), ("SyzygyPath", a.syzygy))),
         "C_match_compiled": (base + ["--compile", "default", "--compile-buckets", "64"], ()),
     }

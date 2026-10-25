@@ -6,7 +6,7 @@ fp16 keeps 10 mantissa bits to bf16's 7 but tops out at 65504, so the checks are
      process (graphed, as in play; fp32 = the same weights, no autocast, eager, the reference): max / mean
      differences, top-prior and top-Q move agreement, non-finite counts, evaluator speed;
   2. headroom: the largest finite |output| of any module, and non-finite outputs, in eager forwards with hooks;
-  3. search: saturn.py over UCI at Precision bf16 and fp16 on the same positions, go nodes N: same move, score.
+  3. search: cassini.py over UCI at Precision bf16 and fp16 on the same positions, go nodes N: same move, score.
     python fp16_check.py --weights W [--positions 2048] [--search 60] [--nodes 4000] [--json out.json] [--device cpu]
 (--device cpu: a plumbing test only; no autocast there, so every precision is fp32.)
 """
@@ -16,7 +16,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GM = os.path.dirname(HERE)
-ENTRY = os.path.join(HERE, "saturn.py")
+ENTRY = os.path.join(HERE, "cassini.py")
 
 
 def child(a):
@@ -25,13 +25,13 @@ def child(a):
     os.environ["CM_AMP_DTYPE"] = a.prec if a.prec in ("bf16", "fp16") else "bf16"
     sys.path.insert(0, os.path.join(GM, "data")); sys.path.insert(0, GM); sys.path.insert(0, HERE)
     import torch, chess
-    import saturn
+    import cassini
     from eval_graph import GraphedEvaluator
     from chessbench_map import board_key, move_code
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False
     dev = torch.device(a.device)
     fens = [l.strip() for l in open(a.fens) if l.strip()]
-    m = saturn.load_net(a.weights, dev)[0]
+    m = cassini.load_net(a.weights, dev)[0]
     graphs = a.prec != "fp32" and dev.type == "cuda"
     ev = GraphedEvaluator(m, dev, graphs=graphs, leaf="q")
     if a.prec == "fp32":

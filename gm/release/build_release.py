@@ -1,14 +1,14 @@
-"""Assemble the Saturn 6 package folder from the repository.
+"""Assemble the Cassini 6 package folder from the repository.
 
-    python build_release.py --out DIR [--weights W.pt] [--launcher saturn.exe] [--wheel gmcore.whl ...]
+    python build_release.py --out DIR [--weights W.pt] [--launcher cassini.exe] [--wheel gmcore.whl ...]
 
 DIR gets:
-  saturn.py                     the UCI entry (gm/release/saturn.py)
-  saturn.exe                    the Windows launcher (gm/release/launcher), if given
+  cassini.py                     the UCI entry (gm/release/cassini.py)
+  cassini.exe                    the Windows launcher (gm/release/launcher), if given
   src/gm/...  src/engine/...    exactly the modules the engine imports (MODULES; checked by test_release_layout)
   src/core_rs/                  the Rust tree core's sources (GPL-3.0 shakmaty inside: its source ships along)
   src/launcher/                 the launcher's sources
-  weights/saturn-v6-1200000.pt  the network, if given
+  weights/cassini-v6-1200000.pt  the network, if given
   wheels/                       gmcore wheels, if given
   README.txt  THIRD_PARTY.txt  selftest.py  selftest.bat
 The Python runtime (python/) is added by relbuild.sh, not here.
@@ -18,7 +18,7 @@ import argparse, hashlib, json, os, shutil, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 GM = os.path.dirname(HERE)
 ROOT = os.path.dirname(GM)
-# the import closure of puct_rs.PuctRS + saturn (triton_scan is imported lazily)
+# the import closure of puct_rs.PuctRS + cassini (triton_scan is imported lazily)
 MODULES = ["gm/puct_rs.py", "gm/mars_gm.py", "gm/mars_tree.py", "gm/mars_wm.py", "gm/world_model.py", "gm/wm_kernels.py",
            "gm/eval_graph.py", "gm/uci_gm.py", "gm/model.py", "gm/loader.py", "gm/targets.py", "gm/data/chessbench_map.py",
            "engine/mamba.py", "engine/triton_scan.py"]
@@ -54,20 +54,20 @@ def build(out, weights="", launcher="", wheels=()):
     os.makedirs(os.path.join(ldst, "src"))
     for f in ("Cargo.toml", "Cargo.lock", os.path.join("src", "main.rs")):
         shutil.copy2(os.path.join(lsrc, f), os.path.join(ldst, f))
-    shutil.copy2(os.path.join(HERE, "saturn.py"), os.path.join(out, "saturn.py"))
-    man["files"]["saturn.py"] = sha(os.path.join(out, "saturn.py"))
+    shutil.copy2(os.path.join(HERE, "cassini.py"), os.path.join(out, "cassini.py"))
+    man["files"]["cassini.py"] = sha(os.path.join(out, "cassini.py"))
     for f in DOCS:
         src = os.path.join(HERE, "pkg", f)
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(out, f))
     if launcher:
-        shutil.copy2(launcher, os.path.join(out, "saturn.exe"))
-        man["files"]["saturn.exe"] = sha(os.path.join(out, "saturn.exe"))
+        shutil.copy2(launcher, os.path.join(out, "cassini.exe"))
+        man["files"]["cassini.exe"] = sha(os.path.join(out, "cassini.exe"))
     if weights:
         os.makedirs(os.path.join(out, "weights"), exist_ok=True)
-        d = os.path.join(out, "weights", "saturn-v6-1200000.pt")
+        d = os.path.join(out, "weights", "cassini-v6-1200000.pt")
         shutil.copy2(weights, d)
-        man["files"]["weights/saturn-v6-1200000.pt"] = sha(d)
+        man["files"]["weights/cassini-v6-1200000.pt"] = sha(d)
     for w in wheels:
         os.makedirs(os.path.join(out, "wheels"), exist_ok=True)
         shutil.copy2(w, os.path.join(out, "wheels", os.path.basename(w)))

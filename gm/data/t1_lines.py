@@ -1,4 +1,4 @@
-"""A data/t1_pack.py pack (positions from Saturn's games, each labelled by a BT4 800-node search) ->
+"""A data/t1_pack.py pack (positions from Cassini's games, each labelled by a BT4 800-node search) ->
 world-model line shards (wm_gen.py layout) whose targets come from the search, not the evaluator, so a
 world model trained on them can carry search-level values at O(1) step cost.
 

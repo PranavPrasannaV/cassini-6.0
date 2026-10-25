@@ -1,6 +1,6 @@
 
 """
-Saturn v3 supervised training pipeline.
+Cassini v3 supervised training pipeline.
 
 Phases:
     eval     Train the Evaluation Mamba (policy KL + WDL CE + eval-bucket
@@ -1321,7 +1321,7 @@ class DynamicsTrainer:
 
 
 def main():
-    p = argparse.ArgumentParser(description="Saturn v3 training")
+    p = argparse.ArgumentParser(description="Cassini v3 training")
     p.add_argument("--phase", choices=["eval", "vectors", "search", "all"], default="all")
     p.add_argument("--data", default="data/training")
     p.add_argument("--epochs", type=int, default=12)

@@ -1,5 +1,5 @@
-"""Saturn 6 self-test: starts the engine exactly as a GUI would (saturn.exe on Windows if present, else
-python saturn.py), talks UCI to it, and reports the GPU, the start-up time, the search speed and a few moves.
+"""Cassini 6 self-test: starts the engine exactly as a GUI would (cassini.exe on Windows if present, else
+python cassini.py), talks UCI to it, and reports the GPU, the start-up time, the search speed and a few moves.
 
     selftest.bat                     (Windows)
     python selftest.py [--weights FILE] [--device cpu]
@@ -15,8 +15,8 @@ def main():
     ap.add_argument("--device", default="")
     ap.add_argument("--movetime", type=int, default=5000)
     a = ap.parse_args()
-    exe = os.path.join(HERE, "saturn.exe")
-    cmd = [exe] if platform.system() == "Windows" and os.path.exists(exe) else [sys.executable, "-u", os.path.join(HERE, "saturn.py")]
+    exe = os.path.join(HERE, "cassini.exe")
+    cmd = [exe] if platform.system() == "Windows" and os.path.exists(exe) else [sys.executable, "-u", os.path.join(HERE, "cassini.py")]
     print("engine command:", " ".join(cmd))
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     q = queue.Queue()

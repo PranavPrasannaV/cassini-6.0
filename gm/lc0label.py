@@ -1,6 +1,6 @@
-"""Lc0 + BT4 search labels for positions from Saturn's own games.
+"""Lc0 + BT4 search labels for positions from Cassini's own games.
 
-DAgger / expert iteration: the student (Saturn's PUCT-RS search) plays, the expert (Lc0 + BT4 searching
+DAgger / expert iteration: the student (Cassini's PUCT-RS search) plays, the expert (Lc0 + BT4 searching
 NODES nodes) labels the positions the student actually reaches. Each game is replayed move by move
 into one lc0 process with its full move history (BT4 reads history planes), and every chosen ply
 is searched with `go nodes NODES`; lc0's verbose move stats give, per root move, visits N, prior

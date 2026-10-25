@@ -2,10 +2,10 @@
 """
 Tournament / Elo testing harness.
 
-Plays Saturn (MCTS-primary MoveSelector) against an opponent and reports the
+Plays Cassini (MCTS-primary MoveSelector) against an opponent and reports the
 score and an Elo-difference estimate. Opponents:
     - stockfish  - a UCI Stockfish binary capped by depth / movetime / Skill Level
-    - self       - another Saturn checkpoint (regression vs a previous net)
+    - self       - another Cassini checkpoint (regression vs a previous net)
     - random     - sanity baseline
 
 Uses python-chess directly, with no CuteChess dependency.

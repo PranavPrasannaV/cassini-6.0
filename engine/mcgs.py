@@ -1,5 +1,5 @@
 
-"""Transposition table for Monte-Carlo graph search in MARS (Saturn v4).
+"""Transposition table for Monte-Carlo graph search in MARS (Cassini v4).
 
 Positions are keyed by Zobrist hash, so a value estimated on one rollout line is shared with every
 other line that reaches the same board. Values depend only on the board and are safe to cache. The

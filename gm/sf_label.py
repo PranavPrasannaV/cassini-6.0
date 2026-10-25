@@ -1,9 +1,9 @@
-"""Stockfish 19 labels for hard positions from Saturn's own games.
+"""Stockfish 19 labels for hard positions from Cassini's own games.
 
     python sf_label.py --pos POS.json --ckpt V5.pt --out OUT.jsonl [--nodes 2000000] [--procs N] [--part P --parts K]
                        [--sf /mnt/bin/stockfish] [--syzygy /mnt/syzygy] [--device cuda]
 
-POS.json: a list of {"fen", ...} (c4_positions.py: positions from Saturn's games against Stockfish, excluding the
+POS.json: a list of {"fen", ...} (c4_positions.py: positions from Cassini's games against Stockfish, excluding the
 held-out match openings). For each position:
   1 the --ckpt evaluator's policy (no search; "v5" in the output) gives its top-8 moves (GPU, batched)
   2 Stockfish searches NODES nodes with MultiPV 3 (its own best three moves, so Stockfish's best is a candidate even

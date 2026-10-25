@@ -1,6 +1,6 @@
 
 """
-Move selection for Saturn v3.
+Move selection for Cassini v3.
 
     Phase 0: Syzygy tablebase     -> exact play with <= 7 pieces
     Phase A: search               -> batched neural MCTS (default), MARS, or alpha-beta

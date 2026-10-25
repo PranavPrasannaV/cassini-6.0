@@ -1,11 +1,11 @@
 """Self-play games of PUCT-RS.
 
-Saturn plays itself at a fixed node budget per move. Each game starts from a random line of
+Cassini plays itself at a fixed node budget per move. Each game starts from a random line of
 the match book (first BOOK_PLIES plies, as fastchess plays it), then the first TEMP_PLIES plies of
 the engine's own play pick a move with probability proportional to visits^(1/temp); after that the
 most visited move (the engine's normal rule). Every searched position is recorded with the root
 visit counts and root Q of each visited move, so the same games serve as positions to relabel with
-an Lc0 + BT4 search and as Saturn's own search targets.
+an Lc0 + BT4 search and as Cassini's own search targets.
 
 Ends: checkmate / stalemate / insufficient material / 50 moves / threefold (python-chess, claimed);
 5-man Syzygy WDL; resign when |value| >= RESIGN for RESIGN_PLIES consecutive plies (both sides'

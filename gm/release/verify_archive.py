@@ -1,8 +1,8 @@
-"""Check a published Saturn 6 archive exactly as a tester downloads it (the verify step of relbuild.sh).
+"""Check a published Cassini 6 archive exactly as a tester downloads it (the verify step of relbuild.sh).
 
     python verify_archive.py ARCHIVE --published ARCHIVE.sha256 --weights-sha W.sha256 --json OUT.json
 
-ARCHIVE is Saturn-6.0-windows.zip or .7z (py7zr for the 7z). Checks: the archive's SHA-256 against the published
+ARCHIVE is Cassini-6.0-windows.zip or .7z (py7zr for the 7z). Checks: the archive's SHA-256 against the published
 .sha256; every member's CRC (zip testzip / 7z test); the files a Windows start needs; the weights inside against the release
 weights' SHA-256; every MANIFEST.json hash against the file in the archive; the embeddable Python's ._pth. Concurrent
 builds can leave one build's archive beside another's .sha256, so if the contents pass but only the hash differs, it
@@ -10,9 +10,9 @@ writes ARCHIVE.sha256.new (the archive's real hash) for the caller to publish. E
 """
 import argparse, hashlib, io, json, sys
 
-ROOT = "Saturn-6.0/"
-NEED = ["saturn.exe", "saturn.py", "selftest.bat", "selftest.py", "README.txt", "COPYING.txt", "THIRD_PARTY.txt",
-        "MANIFEST.json", "weights/saturn-v6-1200000.pt", "python/python.exe", "python/python312.dll",
+ROOT = "Cassini-6.0/"
+NEED = ["cassini.exe", "cassini.py", "selftest.bat", "selftest.py", "README.txt", "COPYING.txt", "THIRD_PARTY.txt",
+        "MANIFEST.json", "weights/cassini-v6-1200000.pt", "python/python.exe", "python/python312.dll",
         "python/python312._pth", "python/python312.zip", "python/Lib/site-packages/torch/__init__.py",
         "python/Lib/site-packages/torch/lib/torch_cuda.dll", "python/Lib/site-packages/torch/lib/cudart64_13.dll",
         "python/Lib/site-packages/chess/__init__.py", "python/Lib/site-packages/numpy/__init__.py",
@@ -74,7 +74,7 @@ def main():
         except KeyError:
             bad.append(rel + " (absent)")
     out["manifest_files"], out["manifest_bad"] = len(man["files"]), bad
-    out["weights_sha_ok"] = man["files"].get("weights/saturn-v6-1200000.pt") == wsha and not any(
+    out["weights_sha_ok"] = man["files"].get("weights/cassini-v6-1200000.pt") == wsha and not any(
         b.startswith("weights/") for b in bad)
     out["pth"] = read(ROOT + "python/python312._pth").decode().splitlines()
     out["ok"] = (out["bad_member"] is None and not out["missing"] and not bad and out["weights_sha_ok"]

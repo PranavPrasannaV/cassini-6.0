@@ -1,6 +1,6 @@
 
 """
-Batched neural MCTS, the main search for Saturn v3.
+Batched neural MCTS, the main search for Cassini v3.
 
     - PUCT selection with action-value initialisation (KataGo-style): a new child starts with the eval
       network's Q estimate for that move instead of 0.

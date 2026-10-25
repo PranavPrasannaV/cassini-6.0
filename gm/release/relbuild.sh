@@ -1,5 +1,5 @@
 #!/bin/bash
-# relbuild.sh STAGE [ARGS]: build and validate the Saturn 6 release on a GPU node. Everything lands in blob
+# relbuild.sh STAGE [ARGS]: build and validate the Cassini 6 release on a GPU node. Everything lands in blob
 # release/v6/ (STAGE.log + STAGE.json each).
 #   export            ckpt/v6/ema1200000.pt -> release/v6/chessmamba6-v6-1200000.pt (bf16 Linears, tensors only) +
 #                     the bitwise evaluator check on 2,048 positions (export_weights.py)
@@ -12,14 +12,14 @@
 #                     (8moves_v3, sequential, colours reversed); time losses / illegal moves / crashes counted.
 #                     frc: Chess960 instead (CCRL tests GPU engines on its FRC 40/2 list), N/2 start positions
 #                     drawn with seed START, each played with colours reversed, UCI_Chess960 on both engines;
-#                     fp16: standard chess with Saturn at Precision fp16 (the opt-in path for GPUs before Ampere),
+#                     fp16: standard chess with Cassini at Precision fp16 (the opt-in path for GPUs before Ampere),
 #                     tag fp16_TC
 #   fp16check         release/fp16_check.py in the same pinned-torch venv: fp32 / bf16 / fp16 evaluator outputs of the
 #                     release weights on 2,048 positions (differences, top-move agreement, non-finite counts, the
 #                     largest activation, speed) + the release entry at Precision bf16 vs fp16 on 60 positions, 4,000 nodes
 #   windows           the Windows package (embeddable Python 3.12 + torch cu130 for win_amd64 + chess + numpy + the
-#                     Windows gmcore wheel + saturn.exe, both built on Windows and staged in release/build/)
-#                     -> release/v6/Saturn-6.0-windows.zip (+ .sha256)
+#                     Windows gmcore wheel + cassini.exe, both built on Windows and staged in release/build/)
+#                     -> release/v6/Cassini-6.0-windows.zip (+ .sha256)
 set -eo pipefail
 STAGE=$1; shift
 U=$(cat ~/.gm_url); B=${U%%\?*}; S=${U#*\?}
@@ -89,13 +89,13 @@ case $STAGE in
     python $REL/build_release.py --out $P --weights $W
     ln -sfn $V $P/python
     $V/bin/python $P/selftest.py 2>&1 | tee $R/selftest_$TAG.txt
-    printf '#!/bin/bash\nexec %s -u %s/saturn.py\n' "$V/bin/python" "$P" > $R/cm6.sh; chmod +x $R/cm6.sh
+    printf '#!/bin/bash\nexec %s -u %s/cassini.py\n' "$V/bin/python" "$P" > $R/cm6.sh; chmod +x $R/cm6.sh
     rm -f $R/games_$TAG.pgn
-    # GPU memory every 20 s during the games (Saturn is the GPU's only user; Stockfish runs on the CPU)
+    # GPU memory every 20 s during the games (Cassini is the GPU's only user; Stockfish runs on the CPU)
     ( while true; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1; sleep 20; done ) > $R/gpumem_$TAG.txt 2>/dev/null &
     MEMPID=$!
-    # SyzygyPath on Saturn too: CCRL conditions give both engines tablebases
-    /mnt/bin/fastchess -engine name=Saturn cmd=$R/cm6.sh option.SyzygyPath=/mnt/syzygy $O960 $OPRE \
+    # SyzygyPath on Cassini too: CCRL conditions give both engines tablebases
+    /mnt/bin/fastchess -engine name=Cassini cmd=$R/cm6.sh option.SyzygyPath=/mnt/syzygy $O960 $OPRE \
         -engine name=Stockfish19 cmd=/mnt/bin/stockfish option.Threads=1 option.Hash=256 option.SyzygyPath=/mnt/syzygy $O960 \
         -each tc=$TC proto=uci \
         $OPEN \
@@ -106,7 +106,7 @@ case $STAGE in
     kill $MEMPID 2>/dev/null || true
     echo "GPU memory used during the games (MiB): max $(sort -n $R/gpumem_$TAG.txt | tail -1), $(wc -l < $R/gpumem_$TAG.txt) samples"
     tail -25 $R/fastchess_$TAG.log
-    python $REL/game_audit.py $R/games_$TAG.pgn $R/fastchess_$TAG.log Saturn > $R/games_$TAG.json; cat $R/games_$TAG.json
+    python $REL/game_audit.py $R/games_$TAG.pgn $R/fastchess_$TAG.log Cassini > $R/games_$TAG.json; cat $R/games_$TAG.json
     for f in games_$TAG.pgn fastchess_$TAG.log games_$TAG.json selftest_$TAG.txt; do up $R/$f $f; done
     ;;
   fp16check)
@@ -129,12 +129,12 @@ case $STAGE in
   windows)
     get release/v6/chessmamba6-v6-1200000.pt $W
     mkdir -p $R/winbuild; cd $R/winbuild
-    get release/build/saturn.exe $R/winbuild/saturn.exe
+    get release/build/cassini.exe $R/winbuild/cassini.exe
     WHL=$(timeout 120 /mnt/bin/azcopy list "$B/release/build/?$S" 2>/dev/null | grep -o 'gmcore[^;]*win_amd64\.whl' | head -1)
     [ -n "$WHL" ] || { echo "no Windows gmcore wheel in release/build/"; exit 1; }
     get release/build/$WHL $R/winbuild/$WHL
-    P=$R/winbuild/Saturn-6.0; rm -rf $P
-    python $REL/build_release.py --out $P --weights $W --launcher $R/winbuild/saturn.exe
+    P=$R/winbuild/Cassini-6.0; rm -rf $P
+    python $REL/build_release.py --out $P --weights $W --launcher $R/winbuild/cassini.exe
     [ -s python-$PYEMB-embed-amd64.zip ] || curl -sfL -o python-$PYEMB-embed-amd64.zip https://www.python.org/ftp/python/$PYEMB/python-$PYEMB-embed-amd64.zip
     mkdir -p $P/python && python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" python-$PYEMB-embed-amd64.zip $P/python
     # the embeddable distribution reads only the paths in pythonXY._pth: add site-packages (and keep the stdlib zip)
@@ -174,26 +174,26 @@ EOF
     cd $R/winbuild
     python -c "
 import zipfile, os, sys
-root = 'Saturn-6.0'
-with zipfile.ZipFile('Saturn-6.0-windows.zip', 'w', zipfile.ZIP_DEFLATED, allowZip64=True, compresslevel=6) as z:
+root = 'Cassini-6.0'
+with zipfile.ZipFile('Cassini-6.0-windows.zip', 'w', zipfile.ZIP_DEFLATED, allowZip64=True, compresslevel=6) as z:
     for d, _, fs in os.walk(root):
         for f in fs:
             z.write(os.path.join(d, f))
-print('zip bytes', os.path.getsize('Saturn-6.0-windows.zip'))
+print('zip bytes', os.path.getsize('Cassini-6.0-windows.zip'))
 "
-    du -sh Saturn-6.0 Saturn-6.0-windows.zip
-    sha256sum Saturn-6.0-windows.zip | tee Saturn-6.0-windows.zip.sha256
-    up Saturn-6.0-windows.zip Saturn-6.0-windows.zip
-    up Saturn-6.0-windows.zip.sha256 Saturn-6.0-windows.zip.sha256
+    du -sh Cassini-6.0 Cassini-6.0-windows.zip
+    sha256sum Cassini-6.0-windows.zip | tee Cassini-6.0-windows.zip.sha256
+    up Cassini-6.0-windows.zip Cassini-6.0-windows.zip
+    up Cassini-6.0-windows.zip.sha256 Cassini-6.0-windows.zip.sha256
     # also a smaller .7z (LZMA2), since GitHub caps release assets at 2 GiB. Non-fatal: the .zip stands alone
     python -m venv $R/v7z && $R/v7z/bin/pip install -q py7zr 2>&1 | tail -1 || true
     if $R/v7z/bin/python -c "import py7zr" 2>/dev/null; then
       $R/v7z/bin/python -c "
 import py7zr, os
-with py7zr.SevenZipFile('Saturn-6.0-windows.7z', 'w', filters=[{'id': py7zr.FILTER_LZMA2, 'preset': 7}]) as z:
-    z.writeall('Saturn-6.0')
-print('7z bytes', os.path.getsize('Saturn-6.0-windows.7z'))
-" && sha256sum Saturn-6.0-windows.7z | tee Saturn-6.0-windows.7z.sha256 && up Saturn-6.0-windows.7z Saturn-6.0-windows.7z && up Saturn-6.0-windows.7z.sha256 Saturn-6.0-windows.7z.sha256 || echo "7z failed (the .zip stands)"
+with py7zr.SevenZipFile('Cassini-6.0-windows.7z', 'w', filters=[{'id': py7zr.FILTER_LZMA2, 'preset': 7}]) as z:
+    z.writeall('Cassini-6.0')
+print('7z bytes', os.path.getsize('Cassini-6.0-windows.7z'))
+" && sha256sum Cassini-6.0-windows.7z | tee Cassini-6.0-windows.7z.sha256 && up Cassini-6.0-windows.7z Cassini-6.0-windows.7z && up Cassini-6.0-windows.7z.sha256 Cassini-6.0-windows.7z.sha256 || echo "7z failed (the .zip stands)"
     else
       echo "no py7zr: .zip only"
     fi
@@ -205,9 +205,9 @@ print('7z bytes', os.path.getsize('Saturn-6.0-windows.7z'))
     # builds can leave one's archive beside the other's .sha256: if the contents pass and only the hash differs, the
     # archive's real hash is published
     python -m venv $R/vv && $R/vv/bin/pip install -q py7zr 2>&1 | tail -1 || true
-    mkdir -p $R/verify; cd $R/verify; rm -rf Saturn-6.0-windows.* weights.sha256
+    mkdir -p $R/verify; cd $R/verify; rm -rf Cassini-6.0-windows.* weights.sha256
     get release/v6/chessmamba6-v6-1200000.pt.sha256 weights.sha256
-    for f in Saturn-6.0-windows.zip Saturn-6.0-windows.7z; do
+    for f in Cassini-6.0-windows.zip Cassini-6.0-windows.7z; do
       get release/v6/$f $f || { echo "MISSING $f"; continue; }
       get release/v6/$f.sha256 $f.published || echo "no published $f.sha256"
       if $R/vv/bin/python $REL/verify_archive.py $f --published $f.published --weights-sha weights.sha256 --json $f.verify.json; then

@@ -1,5 +1,5 @@
 """
-Convert the Lichess pre-evaluated positions dataset into Saturn v3 training
+Convert the Lichess pre-evaluated positions dataset into Cassini v3 training
 arrays. The dataset already carries Stockfish analysis for every position, so
 no local engine is needed.
 
@@ -485,7 +485,7 @@ def convert_lichess_evals(input_dir, output_dir, max_positions=5_000_000,
                           no_merge=False, merge_only=False):
     os.makedirs(output_dir, exist_ok=True)
     print("=" * 64)
-    print("Saturn v4 - Lichess Eval Converter")
+    print("Cassini v4 - Lichess Eval Converter")
     print("=" * 64)
     print(f"  Input:   {input_dir}")
     print(f"  Output:  {output_dir}")

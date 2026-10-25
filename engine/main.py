@@ -1,6 +1,6 @@
 
 """
-Saturn v2 FastAPI server.
+Cassini v2 FastAPI server.
 
 Serves the dual-Mamba engine:
     1. Evaluation Mamba -> policy, WDL, uncertainty, embedding
@@ -142,7 +142,7 @@ def build_selector():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("\n" + "=" * 50)
-    print("Saturn v2 - Starting")
+    print("Cassini v2 - Starting")
     print("=" * 50)
     
     try:
@@ -155,7 +155,7 @@ async def lifespan(app: FastAPI):
         build_selector()
         
         print("\n" + "=" * 50)
-        print("Saturn v2 - Ready")
+        print("Cassini v2 - Ready")
         print("=" * 50 + "\n")
         
     except Exception as e:
@@ -167,11 +167,11 @@ async def lifespan(app: FastAPI):
         build_selector()
     
     yield
-    print("Shutting down Saturn v2...")
+    print("Shutting down Cassini v2...")
 
 
 app = FastAPI(
-    title="Saturn v2",
+    title="Cassini v2",
     description="Dual-Mamba chess engine with geometric embedding navigation",
     lifespan=lifespan,
 )
@@ -189,7 +189,7 @@ app.add_middleware(
 async def health():
     return {
         "status": "ok",
-        "engine": "Saturn v2",
+        "engine": "Cassini v2",
         "eval_model": eval_model is not None,
         "search_model": search_model is not None,
         "navigator": navigator is not None and bool(navigator.advantage_vectors),

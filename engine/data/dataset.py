@@ -1,6 +1,6 @@
 
 """
-Memory-mapped datasets for Saturn v3 supervised training.
+Memory-mapped datasets for Cassini v3 supervised training.
 
 ChessDataset returns a dict per position:
     input_ids     (L,)  long   - board encoding

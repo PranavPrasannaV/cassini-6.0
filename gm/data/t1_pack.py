@@ -7,7 +7,7 @@ batch with --lc0 PREFIX --lc0-frac F, plus two per-move arrays that loader.Lc0Lo
   <prefix>.win.npy      (M,) uint16    zero (Lc0 convention; qall/qmask carry the Q targets)
   <prefix>.pol.npy      (M,) uint16    round(BT4 search visit share * 65535)
   <prefix>.lc0.npy      (P,) LC0_DTYPE root_q/root_d (BT4 search root), best_q/best_d (most visited
-                                        move), played_q (Saturn's move in that game, root Q if
+                                        move), played_q (Cassini's move in that game, root Q if
                                         unvisited), result_q = root_q, plies_left = BT4 moves-left
   <prefix>.qall.npy     (M,) uint16    round((1 + Q) / 2 * 65535): BT4 search Q of each visited move
   <prefix>.qmask.npy    (M,) uint8     1 where the move was visited (Q target), else 0
@@ -57,7 +57,7 @@ def convert(paths, out, min_nodes=1):
                 q = r["q"]
                 rq = float(r["wdl"][0] - r["wdl"][2]); rd = float(r["wdl"][1])
                 best = max(n, key=n.get)
-                # the move Saturn played from here (the next move of the labelled game)
+                # the move Cassini played from here (the next move of the labelled game)
                 gm = r.get("next")
                 f["boards"].append(np.frombuffer(board_key(b.fen()), np.uint8)[None])
                 f["moves"].append(np.array([move_code(u) for u in legal], np.uint16))

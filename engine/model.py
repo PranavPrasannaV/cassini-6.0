@@ -1,5 +1,5 @@
 
-"""Saturn v2 multi-head model.
+"""Cassini v2 multi-head model.
 
 A Mamba-3 backbone, a fusion of the last hidden state with the global average, then policy, WDL,
 uncertainty, strategy, action-value and distributional value heads. get_embedding() exposes the

@@ -1,6 +1,6 @@
 """Time ladder: would more search have saved the losing moves?
 
-The loss-window positions of Saturn's games against Stockfish (lw_positions.py -> relabel.py --fens: every legal
+The loss-window positions of Cassini's games against Stockfish (lw_positions.py -> relabel.py --fens: every legal
 move labelled by Stockfish 19) are searched again by PUCT-RS with the engine's settings at fixed visit budgets of
 1x, 2x, 4x and 8x the tree the engine had in the game (the PGN depth field, thousands of nodes). Positions whose
 played move lost at least --min-regret win probability are the errors; --controls positions below it are the

@@ -1,15 +1,16 @@
-# Saturn
+# Cassini
 
-Saturn is a UCI chess engine for NVIDIA GPUs. It runs a PUCT tree search guided by a 188M-parameter
+Cassini is a UCI chess engine for NVIDIA GPUs. It runs a PUCT tree search guided by a 188M-parameter
 transformer that evaluates positions. Earlier versions were called ChessMamba and used Mamba state-space
 layers. Some identifiers in the code still carry that name (the `ChessMamba` class, `MambaGM`, the
-`CM_*` environment variables).
+`CM_*` environment variables). Version 6.0 was first published as Saturn 6.0 and renamed, since another
+engine already has that name.
 
-Current version: **Saturn 6.0** (network v6, training step 1,200,000).
+Current version: **Cassini 6.0** (network v6, training step 1,200,000).
 
 ## Strength
 
-Saturn 6.0 played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) on one NVIDIA H100. Conditions:
+Cassini 6.0 played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) on one NVIDIA H100. Conditions:
 120 s + 1 s per game, 80 openings from an 8-move book, each played with both colours. The result was
 160 games, +0 =146 -14 (45.6%), about 30 Elo below Stockfish (95% interval -46 to -15). These are not
 CCRL conditions, so this is not a rating estimate.
@@ -48,7 +49,7 @@ gm/                  the current engine
   core_rs_next/      development version of the Rust core
   data/              dataset builders: ChessBench map/reduce, BT4 labelling, Lc0 chunk conversion,
                      tablebase endgames
-  release/           UCI front end (saturn.py), Windows launcher, package build and checks
+  release/           UCI front end (cassini.py), Windows launcher, package build and checks
   play/              play against the engine in a browser
   frozen_v6/         the model code as it was when v6 was trained
   test_*.py          tests; the remaining scripts are benchmarks and diagnostics
@@ -73,13 +74,13 @@ Tested with Python 3.12, PyTorch 2.14.1 (CUDA 13.0), python-chess 1.11.2, NumPy 
    cd gm/core_rs && maturin build --release -o dist && pip install dist/gmcore-*.whl
    ```
 
-3. Put the network at `gm/release/weights/saturn-v6-1200000.pt`, or set the `WeightsFile` UCI option.
+3. Put the network at `gm/release/weights/cassini-v6-1200000.pt`, or set the `WeightsFile` UCI option.
    The weights are not in this repository (380 MB). They ship with the release package.
 
 4. Run the engine and point your GUI at it:
 
    ```bash
-   python gm/release/saturn.py
+   python gm/release/cassini.py
    ```
 
 UCI options: `WeightsFile`, `SyzygyPath`, `Device`, `MoveOverhead`, `CUDAGraphs`, `Compile`,
@@ -89,7 +90,7 @@ cards. `gm/release/pkg/README.txt` describes each option and the Windows package
 ## Windows package
 
 `gm/release/relbuild.sh` builds a self-contained Windows folder. It holds an embedded Python with
-PyTorch, the gmcore wheel, the weights, `saturn.exe` (a small Rust launcher, `gm/release/launcher`), a
+PyTorch, the gmcore wheel, the weights, `cassini.exe` (a small Rust launcher, `gm/release/launcher`), a
 self-test and the full source. `gm/release/build_release.py` assembles the folder, and
 `gm/release/verify_archive.py` checks a built archive against its manifest.
 
@@ -106,5 +107,5 @@ self-test and the full source. `gm/release/build_release.py` assembles the folde
 - Thanks to the Leela Chess Zero project, DeepMind, Lichess, Niklas Fiekas (python-chess, shakmaty,
   shakmaty-syzygy), the PyTorch developers, and Stockfish.
 
-Saturn is free software under the GNU General Public License, version 3 or (at your option) any later
+Cassini is free software under the GNU General Public License, version 3 or (at your option) any later
 version. See `LICENSE`.

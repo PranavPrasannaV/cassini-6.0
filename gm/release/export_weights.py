@@ -67,17 +67,17 @@ def fens_for_check(path, n):
 @torch.no_grad()
 def check(ckpt, out, fens, device):
     """Evaluator outputs (priors, Q, leaf values) of the full checkpoint (uci_gm.load, the match engine's loader) and
-    of the release file (saturn.load_net), each through GraphedEvaluator with CM_BF16W=1: must be bitwise equal."""
+    of the release file (cassini.load_net), each through GraphedEvaluator with CM_BF16W=1: must be bitwise equal."""
     import chess
     os.environ["CM_BF16W"] = "1"
     sys.path.insert(0, HERE)
     from uci_gm import load
     from eval_graph import GraphedEvaluator
     from chessbench_map import board_key, move_code
-    import saturn
+    import cassini
     res = []
     for which in ("ckpt", "release"):
-        m = load(ckpt, device) if which == "ckpt" else saturn.load_net(out, device)[0]
+        m = load(ckpt, device) if which == "ckpt" else cassini.load_net(out, device)[0]
         ev = GraphedEvaluator(m, device, graphs=True, leaf="q")
         pr_all, q_all, v_all = [], [], []
         for s in range(0, len(fens), 64):

@@ -1,6 +1,6 @@
 
 """
-MARS: Mamba Adversarial Recurrent Search (Saturn v4).
+MARS: Mamba Adversarial Recurrent Search (Cassini v4).
 
 A learned best-first Gumbel search in place of MCTS or alpha-beta. Each node is evaluated by an O(1) recurrent
 `step()` of the Search Mamba, which carries SSM state down the line without re-encoding the board; the heavy

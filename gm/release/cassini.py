@@ -1,4 +1,4 @@
-"""Saturn 6: the UCI entry of the released engine.
+"""Cassini 6: the UCI entry of the released engine.
 
 The search is gm/puct_rs.py with --timed --reuse --togo 20 --nncache 300000 (Clock v1, batch 64, cpuct 1.8, leaf q,
 most-visited root move) and the v6 weights (EMA at step 1,200,000). This file adds the release plumbing:
@@ -15,7 +15,7 @@ torch.compile is off by default: Windows has no Triton, and compiling at isready
 start-up limits. The evaluator then runs eagerly inside CUDA graphs: the same search, outputs within bf16
 rounding of the compiled ones (compile_check.py), at a lower node rate.
 
-    python saturn.py            # speaks UCI on stdin / stdout
+    python cassini.py            # speaks UCI on stdin / stdout
 """
 import math, os, platform, queue, sys, threading, time, traceback, warnings
 
@@ -33,8 +33,8 @@ SRC = os.path.join(HERE, "src", "gm") if os.path.isdir(os.path.join(HERE, "src",
 sys.path.insert(0, os.path.join(SRC, "data"))
 sys.path.insert(0, SRC)
 
-NAME, VERSION, AUTHOR = "Saturn", "6.0", "pranavprasannav"
-WEIGHTS = os.path.join(HERE, "weights", "saturn-v6-1200000.pt")
+NAME, VERSION, AUTHOR = "Cassini", "6.0", "pranavprasannav"
+WEIGHTS = os.path.join(HERE, "weights", "cassini-v6-1200000.pt")
 # search settings: puct_rs.py main() defaults plus the release flags
 SIMS, BATCH, CPUCT, TOGO, MAX_BUDGET, NNCACHE = 4000, 64, 1.8, 20, 100000, 300000
 

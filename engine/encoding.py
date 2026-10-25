@@ -26,7 +26,7 @@ _EMPTY = frozenset()
 
 
 class ChessEncoder:
-    """Board encoder for Saturn v2.
+    """Board encoder for Cassini v2.
 
     Encodes a position as a token sequence:
         [START] [move_history...] [BOARD_START] [64 squares] [metadata] [phase]

@@ -233,7 +233,7 @@ def main():
     ne = sum(p.numel() for p in eval_model.parameters())
     ns = sum(p.numel() for p in search_model.parameters())
     print("=" * 70)
-    print(f"Saturn speed bench | device={device} | triton={args.triton}")
+    print(f"Cassini speed bench | device={device} | triton={args.triton}")
     print(f"Eval {ne:,} params | Search {ns:,} params | weights: {src}")
     if args.tiny:
         print("!! --tiny is a smoke test: numbers are NOT representative !!")

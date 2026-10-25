@@ -1,4 +1,4 @@
-Saturn 6.0 - third-party software in this package
+Cassini 6.0 - third-party software in this package
 =====================================================
 
 The engine's own code is in src\ (Python: src\gm, src\engine; Rust: src\core_rs). It links or bundles the
@@ -30,6 +30,6 @@ Rust crates compiled into gmcore (sources: src\core_rs, versions pinned in src\c
 Because python-chess, shakmaty and shakmaty-syzygy are GPL-3.0-or-later, the package as a whole is distributed
 under terms compatible with the GPL version 3, and its complete source code is included in src\.
 
-The launcher saturn.exe is part of this engine (Rust, standard library only; source in src\launcher).
+The launcher cassini.exe is part of this engine (Rust, standard library only; source in src\launcher).
 
 Syzygy endgame tablebases are NOT included. Point the SyzygyPath option at your own copy.
