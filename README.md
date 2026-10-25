@@ -1,0 +1,110 @@
+# Saturn
+
+Saturn is a UCI chess engine for NVIDIA GPUs. It runs a PUCT tree search guided by a 188M-parameter
+transformer that evaluates positions. Earlier versions were called ChessMamba and used Mamba state-space
+layers. Some identifiers in the code still carry that name (the `ChessMamba` class, `MambaGM`, the
+`CM_*` environment variables).
+
+Current version: **Saturn 6.0** (network v6, training step 1,200,000).
+
+## Strength
+
+Saturn 6.0 played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) on one NVIDIA H100. Conditions:
+120 s + 1 s per game, 80 openings from an 8-move book, each played with both colours. The result was
+160 games, +0 =146 -14 (45.6%), about 30 Elo below Stockfish (95% interval -46 to -15). These are not
+CCRL conditions, so this is not a rating estimate.
+
+## How it works
+
+- **Evaluator** (`gm/model.py`): a transformer over the 64 squares with 15 layers, width 1024 and 32
+  heads. It has a learned attention bias in the style of Lc0's smolgen. The board is input from the
+  side to move's point of view. The outputs are a policy over legal moves, a per-move action value
+  (Q), a win/draw/loss value and moves left.
+- **Search** (`gm/puct_rs.py`, `gm/mars_tree.py`): PUCT over a tree kept in Rust (`gm/core_rs`,
+  Python module `gmcore`, built on shakmaty). Leaves are evaluated 64 at a time inside CUDA graphs.
+  The search also uses tree reuse between moves, a 300k-position evaluation cache, Syzygy probing at
+  the root and a time manager tuned on games.
+- **Training data**: the v6 network is a distillation of Leela Chess Zero. It makes no claim to have
+  learned chess on its own:
+  - about 520M positions from DeepMind's ChessBench, relabelled with the policy, per-move values and
+    W/D/L of the Lc0 network BT4-1024x15x32h-swa-6147500-policytune-332 (`gm/data/bt4_label.py`);
+  - from step 252,000 on, a quarter of every batch from Lc0's 2026 self-play training data
+    (`gm/data/lc0_v6.py`, `gm/data/lc0_v7_build.py`), with their visit distributions, values and
+    game results as targets.
+
+  Stockfish was only used as an opponent for testing, never for training targets.
+
+## Layout
+
+```
+gm/                  the current engine
+  model.py           evaluator
+  train.py           training (DDP, bf16, resumable); see --help
+  loader.py, targets.py   training data loading and targets
+  puct_rs.py         the PUCT search used by the release
+  mars_tree.py, mars_gm.py, mars_wm.py, world_model.py   tree search with a learned world model (experimental)
+  eval_graph.py      CUDA-graphed batched evaluator
+  core_rs/           Rust tree and rules core (gmcore)
+  core_rs_next/      development version of the Rust core
+  data/              dataset builders: ChessBench map/reduce, BT4 labelling, Lc0 chunk conversion,
+                     tablebase endgames
+  release/           UCI front end (saturn.py), Windows launcher, package build and checks
+  play/              play against the engine in a browser
+  frozen_v6/         the model code as it was when v6 was trained
+  test_*.py          tests; the remaining scripts are benchmarks and diagnostics
+engine/              the earlier generation: Mamba evaluator, MCTS and the MARS search, self-play,
+                     training and data conversion
+```
+
+## Running from source
+
+Tested with Python 3.12, PyTorch 2.14.1 (CUDA 13.0), python-chess 1.11.2, NumPy 2.5 and einops 0.8.1.
+
+1. Install the Python dependencies (pick the PyTorch build that matches your CUDA driver):
+
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+2. Build and install the Rust core (needs a Rust toolchain):
+
+   ```bash
+   pip install maturin
+   cd gm/core_rs && maturin build --release -o dist && pip install dist/gmcore-*.whl
+   ```
+
+3. Put the network at `gm/release/weights/saturn-v6-1200000.pt`, or set the `WeightsFile` UCI option.
+   The weights are not in this repository (380 MB). They ship with the release package.
+
+4. Run the engine and point your GUI at it:
+
+   ```bash
+   python gm/release/saturn.py
+   ```
+
+UCI options: `WeightsFile`, `SyzygyPath`, `Device`, `MoveOverhead`, `CUDAGraphs`, `Compile`,
+`UCI_Chess960` and `Precision`. `Precision` defaults to bf16 on Ampere and newer and fp16 on older
+cards. `gm/release/pkg/README.txt` describes each option and the Windows package.
+
+## Windows package
+
+`gm/release/relbuild.sh` builds a self-contained Windows folder. It holds an embedded Python with
+PyTorch, the gmcore wheel, the weights, `saturn.exe` (a small Rust launcher, `gm/release/launcher`), a
+self-test and the full source. `gm/release/build_release.py` assembles the folder, and
+`gm/release/verify_archive.py` checks a built archive against its manifest.
+
+## Credits and licences
+
+- Contains information from the Leela Chess Zero training data
+  (https://storage.lczero.org/files/training_data/), made available under the Open Database License
+  (ODbL 1.0).
+- Positions from DeepMind's ChessBench dataset (Ruoss et al., "Amortized Planning with Large-Scale
+  Transformers: A Case Study on Chess", NeurIPS 2024; CC-BY 4.0, with portions CC0 from lichess.org).
+  The positions were relabelled for this project as described above.
+- Training targets distilled from the Leela Chess Zero network
+  BT4-1024x15x32h-swa-6147500-policytune-332 (https://lczero.org).
+- Thanks to the Leela Chess Zero project, DeepMind, Lichess, Niklas Fiekas (python-chess, shakmaty,
+  shakmaty-syzygy), the PyTorch developers, and Stockfish.
+
+Saturn is free software under the GNU General Public License, version 3 or (at your option) any later
+version. See `LICENSE`.

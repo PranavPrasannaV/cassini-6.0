@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+target/
+dist/
+*.pt
+*.npy
+*.bin
+*.pgn
+gm/release/weights/

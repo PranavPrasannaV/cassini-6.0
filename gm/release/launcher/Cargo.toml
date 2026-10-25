@@ -1,0 +1,12 @@
+[package]
+name = "saturn"
+version = "6.0.0"
+edition = "2021"
+
+# std only: no crates to download
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true

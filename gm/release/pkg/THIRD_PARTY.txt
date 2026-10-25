@@ -1,0 +1,35 @@
+Saturn 6.0 - third-party software in this package
+=====================================================
+
+The engine's own code is in src\ (Python: src\gm, src\engine; Rust: src\core_rs). It links or bundles the
+software below, each under its own licence. Licence texts ship with each package: python\LICENSE.txt for
+Python, and the *.dist-info folders under python\Lib\site-packages for the Python packages.
+
+Bundled Python runtime and packages (python\)
+---------------------------------------------
+  Python 3.12.10 (embeddable distribution)    Python Software Foundation License 2.0
+  PyTorch 2.14.1 (CUDA 13.0 build)            BSD-3-Clause
+    with the NVIDIA CUDA runtime, cuBLAS, cuDNN and related libraries it bundles in torch\lib, under NVIDIA's
+    CUDA Toolkit / cuDNN licence terms (redistribution as part of an application is permitted by those terms)
+  PyTorch's dependencies: sympy, mpmath, networkx, jinja2, MarkupSafe, fsspec (BSD licences),
+    filelock (Unlicense), typing_extensions (PSF License), and any others listed in site-packages
+  NumPy                                       BSD-3-Clause (its bundled OpenBLAS: BSD-3-Clause)
+  python-chess 1.11.2                         GPL-3.0-or-later
+  einops 0.8.1                                MIT
+  gmcore 0.1.0 (this engine's Rust move-generation and search-tree core, built from src\core_rs)
+
+Rust crates compiled into gmcore (sources: src\core_rs, versions pinned in src\core_rs\Cargo.lock)
+-------------------------------------------------------------------------------------------------
+  shakmaty 0.27.3 (chess rules)               GPL-3.0-or-later
+  shakmaty-syzygy 0.25.3 (tablebase probing)  GPL-3.0-or-later
+  pyo3 0.23.5 (Python bindings)               Apache-2.0 OR MIT
+  rayon 1.12 and crossbeam                    Apache-2.0 OR MIT
+  arrayvec, bitflags, btoi, either, libc, once_cell, memoffset and the other small crates in Cargo.lock:
+                                              MIT and/or Apache-2.0 (see each crate's licence)
+
+Because python-chess, shakmaty and shakmaty-syzygy are GPL-3.0-or-later, the package as a whole is distributed
+under terms compatible with the GPL version 3, and its complete source code is included in src\.
+
+The launcher saturn.exe is part of this engine (Rust, standard library only; source in src\launcher).
+
+Syzygy endgame tablebases are NOT included. Point the SyzygyPath option at your own copy.

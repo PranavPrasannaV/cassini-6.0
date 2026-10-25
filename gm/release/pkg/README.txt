@@ -1,0 +1,128 @@
+Saturn 6.0
+==========
+
+A UCI chess engine for NVIDIA GPUs: Monte-Carlo tree search (PUCT) guided by a 188-million-parameter
+neural network, a transformer (15 layers, width 1024, 32 attention heads over the 64 squares). Earlier
+versions of the engine were called ChessMamba and used Mamba state-space layers.
+
+  Version      6.0 (network v6, training step 1,200,000)
+  Author       pranavprasannav
+  Licence      GPL-3.0-or-later (COPYING.txt; the complete source code is in src\)
+
+
+Requirements
+------------
+- Windows 10 or 11, 64-bit.
+- An NVIDIA GPU of the Turing generation or newer: GeForce RTX 20xx / GTX 16xx and later, or a data-centre
+  card such as the T4, A100 or H100. The bundled PyTorch has no code for older cards (GTX 10xx and before).
+  On Ampere or newer (RTX 30xx / 40xx / 50xx, RTX A-series, A100, H100) the network runs in bfloat16, the
+  precision behind every published result. Turing cards have no bfloat16 hardware, so on them it runs in
+  float16 (the Precision option). float16 was checked against bfloat16 on an A100: nothing overflows,
+  it is closer to full 32-bit precision than bfloat16 is, and 60 of 60 searches of 4,000 nodes chose
+  the same move (scores within 12 centipawns). It has not been run on a Turing card itself.
+- NVIDIA driver 580 or newer. The bundled PyTorch is built for CUDA 13.0, and its CUDA libraries are
+  included, so no CUDA toolkit is needed.
+- The Microsoft Visual C++ 2015-2022 Redistributable (x64). Most PCs already have it:
+  https://aka.ms/vs/17/release/vc_redist.x64.exe
+- About 4 GB of free GPU memory (the peak in our test games was 4,050 MiB) and 5 GB of disk.
+Without a CUDA GPU the engine falls back to the CPU. That path works, but it is far too slow for games.
+
+
+Quick start
+-----------
+1. Unzip the folder anywhere. A path with only ASCII characters is safest.
+2. Run selftest.bat. It starts the engine as a GUI would and prints the GPU it found, the start-up time
+   and a few moves. It ends with "SELFTEST PASSED".
+3. In your GUI (Cute Chess, Banksia, Arena, fastchess, ...) add saturn.exe as a UCI engine.
+
+"uciok" comes at once. The network loads and warms up at the first "isready". That took about 5 seconds
+on an A100 under Linux. The first start after unzipping can take longer while Windows caches the files,
+so if your GUI has an engine start-up timeout, give it at least 60 seconds.
+
+
+UCI options
+-----------
+  WeightsFile    The network file. Default: weights\saturn-v6-1200000.pt
+  SyzygyPath     A Syzygy tablebase directory, or a ;-separated list (the first existing directory is
+                 used). With 5 pieces or fewer on the board, the root move comes from the tables.
+  Device         auto (default: the first CUDA GPU, else the CPU), cuda, cuda:1, ..., cpu
+  MoveOverhead   Milliseconds subtracted from the clock on every move, for GUI or network lag. Default 0;
+                 the engine already keeps 0.15 s in reserve on every move.
+  CUDAGraphs     true (default). Set it to false only if the GPU driver rejects CUDA graphs.
+  Compile        false (default). torch.compile needs Triton, which Windows does not have.
+  UCI_Chess960   Chess960 / FRC castling. Castling is then sent and read as the king moving onto its own
+                 rook's square, as the UCI convention for Chess960 requires.
+  Precision      auto (default): bfloat16 on Ampere or newer GPUs, the precision all the published results
+                 used, and float16 on older GPUs (Turing), which have no bfloat16 hardware. bf16 or fp16
+                 forces one.
+Hash, Threads and Ponder are not used. The search runs on one CPU thread plus the GPU, and its memory is
+fixed (an evaluation cache of 300,000 positions). Changes to WeightsFile, Device, SyzygyPath, CUDAGraphs,
+Compile or Precision after the first "isready" are ignored until the engine is restarted.
+
+Supported: go wtime / btime / winc / binc / movestogo, go movetime, go nodes, go infinite, stop, and isready
+during a search. "go ponder" is treated as an infinite search until stop or ponderhit, so please play with
+pondering off. The "nodes" in the info lines count network evaluations. Scores are centipawns derived
+from the network's value; a root move from the Syzygy tables reports the table's verdict (cp 20000 for a
+win, -20000 for a loss, 0 for a draw).
+
+
+Strength
+--------
+Measured on one NVIDIA H100 in the cloud, against Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) at
+120 s + 1 s per game, standard chess, 80 openings from an 8-move book, each played with colours reversed:
+160 games, +0 =146 -14 (45.6%), about 30 Elo below that Stockfish (95% interval -46 to -15). Stockfish
+19 on one CPU is rated about 3790 on CCRL's Blitz list, but these conditions are not CCRL's, so this is
+not a CCRL rating estimate.
+Those games ran the engine with torch.compile, which needs Triton and so is not available on Windows.
+On the same GPU this package evaluates about a third fewer positions per second (3,400 against 5,100
+per second on an A100).
+Chess960 works, but the engine is weaker at it: the network was trained on standard chess only (10 test
+games against the same Stockfish on an A100: +0 =4 -6).
+
+Strength depends on the GPU: the engine searches in proportion to the network evaluations the card
+delivers per second. A slower card searches less and plays weaker; by how much has not been measured.
+
+
+How it was made
+---------------
+- Network: trained from scratch for 1.2 million steps of 1,024 positions (about 1.23 billion samples).
+  It is a distillation of Leela Chess Zero's work, and makes no claim to have learned chess
+  independently:
+    * about 520 million positions from DeepMind's ChessBench dataset (positions from Lichess games),
+      relabelled with the policy, per-move values and win/draw/loss outputs of the Lc0 network
+      BT4-1024x15x32h-swa-6147500-policytune-332;
+    * from step 252,000 on, 25% of every batch from the Lc0 project's 2026 training data
+      (k2hybrid-bt4tf13g-v7op1 and cleanvisits-bt4tf13g-v7op1: about 198 million positions of BT4
+      self-play at 800 visits), with their visit distributions, values and game results as targets.
+  The network's architecture follows BT4's shape (15 layers, width 1024, 32 heads, an attention bias in
+  the style of Lc0's "smolgen"). No Stockfish evaluations were used as training targets. Stockfish was used
+  only as an opponent, to measure the engine.
+- Search: the author's own PUCT implementation (a Rust search tree with batched GPU evaluation, tree reuse
+  between moves, an evaluation cache, Syzygy at the root, a time manager tuned on games).
+- Data credits and licences:
+    * Contains information from the Leela Chess Zero training data
+      (https://storage.lczero.org/files/training_data/), made available under the Open Database
+      License (ODbL 1.0).
+    * Positions from DeepMind's ChessBench dataset (Ruoss et al., "Amortized Planning with Large-Scale
+      Transformers: A Case Study on Chess", NeurIPS 2024; CC-BY 4.0, with portions CC0 from
+      lichess.org). The positions were relabelled for this project as described above.
+    * Training targets distilled from the Leela Chess Zero network
+      BT4-1024x15x32h-swa-6147500-policytune-332 (https://lczero.org).
+- Thanks to the Leela Chess Zero project, DeepMind, Lichess, Niklas Fiekas (python-chess, shakmaty,
+  shakmaty-syzygy), the PyTorch developers, and Stockfish (used for testing).
+
+
+Files
+-----
+  saturn.exe             the engine: a launcher that runs the bundled Python with saturn.py
+  saturn.py              the UCI front end
+  src\                   the engine's complete source code: Python (src\gm, src\engine), the Rust core
+                         (src\core_rs) and the launcher (src\launcher)
+  weights\               the network
+  python\                a private Python 3.12 with PyTorch, NumPy, python-chess, einops and gmcore
+                         (the engine's core). Nothing is installed system-wide, and nothing is
+                         downloaded at run time.
+  selftest.bat           the self-test
+  COPYING.txt            the GNU General Public License, version 3
+  THIRD_PARTY.txt        the licences of the bundled software
+  MANIFEST.json          SHA-256 of the engine's files

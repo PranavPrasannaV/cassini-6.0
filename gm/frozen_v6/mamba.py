@@ -1,0 +1,678 @@
+
+"""
+Mamba-3-style SSM in plain PyTorch, with optional Triton scans.
+
+Differences from Mamba-1:
+  1. exponential-trapezoidal discretization (2nd-order accurate)
+  2. complex-valued state transitions (RoPE-like rotations)
+  3. MIMO B/C projections
+  4. BCNorm (RMSNorm on the B, C projections)
+  5. no Conv1d (biases in the B/C projections replace it)
+
+Reference: arXiv:2603.15569 (Mamba-3)
+"""
+
+import math
+import os
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.utils.checkpoint
+from dataclasses import dataclass, field
+from einops import rearrange, repeat
+
+
+# inference scan of the bidirectional block: "" = the reference / Triton path; "exact", "fast", "norot",
+# "norotf" = triton_scan.triton_scan_bidir_infer variants (see Mamba3Block.forward)
+INFER_SCAN = os.environ.get("CM_SCAN_INFER", "")
+
+
+def prime_rot(model):
+    """INFER_SCAN "norot": fill every block's rotation flag (_rot_live's cache) eagerly, one host
+    sync per block, so a torch.compile'd forward reads it as a constant instead of splitting the graph."""
+    with torch.no_grad():
+        for m in model.modules():
+            if hasattr(m, "_rot_live") and hasattr(m, "_compute_A"):
+                m._rot_live(m._compute_A()[1])
+
+
+@dataclass
+class MambaConfig:
+    d_model: int = 512
+    n_layer: int = 16
+    vocab_size: int = 8192
+    d_state: int = 64           # Mamba-3 efficient with larger N
+    expand: int = 2
+    dt_rank: int = 'auto'
+    pad_vocab_size_multiple: int = 8
+    bias: bool = False
+
+    # Mamba-3
+    use_complex: bool = True    # Complex-valued state transitions
+    phase_init: float = 0.0     # A_phase ~ U(-p, p); 0 = zeros (a zero-gradient fixed point)
+    mimo_p: int = 4             # MIMO input/output channels
+    use_bcnorm: bool = True     # RMSNorm on B,C projections
+
+    # negative-eigenvalue tracking channels: the last n_track_state states use a real, signed,
+    # time-invariant eigenvalue tanh(theta) in (-1, 1). Values near -1 flip sign each step, so
+    # they can track parity, which decay-only SSMs cannot.
+    n_track_state: int = 0
+    # forward + reversed scan. Must stay False for any model that uses step() / prime_cache
+    # (the Search Mamba): a bidirectional scan has no left-to-right recurrence.
+    bidirectional: bool = False
+
+    # training memory / speed
+    grad_checkpoint: bool = False  # Recompute each layer in backward to save VRAM
+    # recompute the selective scan chunk by chunk in backward: its (B, chunk, d_inner, d_state)
+    # intermediates dominate training memory, and this keeps one chunk's alive at a time.
+    # Exact gradients.
+    scan_checkpoint: bool = True
+    # fused Triton kernel for the scan (same recurrence, analytic backward). Enable only after
+    # triton_scan.verify() passes on the GPU; train.py --triton runs that check.
+    use_triton_scan: bool = False
+
+    def __post_init__(self):
+        self.d_inner = int(self.expand * self.d_model)
+
+        if self.dt_rank == 'auto':
+            self.dt_rank = math.ceil(self.d_model / 16)
+
+        assert 0 <= self.n_track_state < self.d_state, "n_track_state must be < d_state"
+        self.n_rot_state = self.d_state - self.n_track_state
+
+        if self.vocab_size % self.pad_vocab_size_multiple != 0:
+            self.vocab_size += (
+                self.pad_vocab_size_multiple
+                - self.vocab_size % self.pad_vocab_size_multiple
+            )
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, d: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(d))
+
+    def forward(self, x):
+        # fp32 statistics under bf16 autocast: the sum of squares over d_model loses precision in bf16
+        x32 = x.float()
+        y = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (y * self.weight.float()).to(x.dtype)
+
+
+def einsum(a, b, pattern):
+    return torch.einsum(pattern.replace(" ", ""), a, b)
+
+
+# chunk length of the streaming selective scan: smaller = less peak memory for the
+# (B, chunk, d_inner, d_state) working set, but more Python-level steps. Same result at any value.
+SCAN_CHUNK = 32
+
+
+def parallel_scan(gates, tokens):
+    """
+    GPU-parallel inclusive prefix scan for the linear recurrence:
+        h[t] = gates[t] * h[t-1] + tokens[t],   h[-1] = 0
+
+    Hillis-Steele algorithm: O(log L) sequential steps, each fully
+    parallelised across batch, hidden dim, and state dim.
+
+    Supports both real and complex-valued tensors.
+
+    Args:
+        gates:  (B, L, ...) multiplicative coefficients
+        tokens: (B, L, ...) additive inputs
+
+    Returns:
+        (B, L, ...) hidden states h[0..L-1]
+    """
+    a = gates
+    b = tokens
+
+    stride = 1
+    while stride < a.shape[1]:
+        b = torch.cat([
+            b[:, :stride],
+            a[:, stride:] * b[:, :-stride] + b[:, stride:]
+        ], dim=1)
+        a = torch.cat([
+            a[:, :stride],
+            a[:, stride:] * a[:, :-stride]
+        ], dim=1)
+        stride *= 2
+
+    return b
+
+
+class Mamba3Block(nn.Module):
+    """One Mamba-3 layer: exponential-trapezoidal discretization, complex-valued (rotating) state
+    transitions, MIMO B/C, BCNorm, and no causal Conv1d (biases in B/C replace it)."""
+
+    def __init__(self, config: MambaConfig):
+        super().__init__()
+        self.config = config
+        d_inner = config.d_inner
+        n = config.d_state                  # total state dim
+        n_rot = config.n_rot_state          # rotational/decay channels
+        n_track = config.n_track_state      # negative-eigenvalue tracking channels
+        p = config.mimo_p
+
+        # gate and value
+        self.in_proj = nn.Linear(config.d_model, d_inner * 2, bias=config.bias)
+
+        # SSM parameters: dt_rank + B (n*p) + C (n*p), B/C over all n states; the bias replaces Conv1d
+        ssm_proj_size = config.dt_rank + n * p * 2
+        self.x_proj = nn.Linear(d_inner, ssm_proj_size, bias=True)
+
+        self.dt_proj = nn.Linear(config.dt_rank, d_inner, bias=True)
+        # dt bias = softplus^-1(dt), dt log-uniform in [0.001, 0.1]
+        with torch.no_grad():
+            dt_init = torch.exp(
+                torch.rand(d_inner) * (math.log(0.1) - math.log(0.001)) + math.log(0.001)
+            )
+            inv_dt = dt_init + torch.log(-torch.expm1(-dt_init))
+            self.dt_proj.bias.copy_(inv_dt)
+            self.dt_proj.bias._no_reinit = True
+
+        # A for the rotational / decay channels (the first n_rot states)
+        if n_rot > 0:
+            if config.use_complex:
+                # Rotational dynamics: A = r * exp(i*theta)
+                log_A_mag = torch.log(
+                    repeat(torch.arange(1, n_rot + 1, dtype=torch.float32), 'n -> d n', d=d_inner)
+                )
+                self.A_log_mag = nn.Parameter(log_A_mag)
+                # at phase 0 the loss gradient on A_phase is exactly 0 (A_real = mag cos(phase) and the
+                # scan's cos(delta x A_imag) factor both have zero slope there), so a zero init is a fixed
+                # point: trained models keep A_imag == 0 and the rotational channels act as real decays
+                self.A_phase = nn.Parameter(torch.zeros(d_inner, n_rot))
+                if config.phase_init:
+                    with torch.no_grad():
+                        self.A_phase.uniform_(-config.phase_init, config.phase_init)
+            else:
+                A = repeat(torch.arange(1, n_rot + 1, dtype=torch.float32), 'n -> d n', d=d_inner)
+                self.A_log = nn.Parameter(torch.log(A))
+
+        # tracking channels (the last n_track states): lambda = tanh(theta) in (-1, 1), initialised
+        # across the range including near -1, so some channels start as sign-flip (parity) trackers
+        if n_track > 0:
+            theta = torch.atanh(torch.linspace(-0.95, 0.95, n_track).clamp(-0.999, 0.999))
+            self.track_theta = nn.Parameter(theta.unsqueeze(0).repeat(d_inner, 1))
+
+        if config.use_bcnorm:
+            self.b_norm = RMSNorm(n * p)
+            self.c_norm = RMSNorm(n * p)
+
+        self.D = nn.Parameter(torch.ones(d_inner))
+        self.out_proj = nn.Linear(d_inner, config.d_model, bias=config.bias)
+        # depth-scaled init (GPT-2 / Mamba convention): std 0.02 / sqrt(2 * n_layer) for the residual-stream
+        # projection, so activations don't grow with depth; applied in Mamba._init_weights
+        self.out_proj._residual_scale = (2 * config.n_layer) ** -0.5
+
+    def _rot_live(self, A_imag):
+        """INFER_SCAN "norot": False only if every A_imag entry is exactly 0 (see the A_phase comment), so
+        the inference scan may skip the rotation and stay bit-identical. One host sync per block,
+        cached until the phase parameters change (their _version)."""
+        if A_imag is None:
+            return False
+        c = getattr(self, "_rot_cache", None)
+        # under torch.compile, return the flag an eager call cached (prime_rot) as a constant: the _version
+        # check and the host sync below would split the graph
+        if c is not None and torch.compiler.is_compiling():
+            return c[1]
+        key = (self.A_phase._version, self.A_log_mag._version)
+        if c is None or c[0] != key:
+            c = self._rot_cache = (key, bool((A_imag != 0).any()))
+        return c[1]
+
+    def _compute_A(self):
+        """
+        Return (A_real, A_imag) for the ROTATIONAL channels, shape (d_inner, n_rot),
+        or (None, None) if there are no rotational channels.
+
+        Complex: A = mag * exp(i*phase) with mag = -exp(A_log_mag) (decaying).
+        Real:    A = -exp(A_log), A_imag = None.
+        """
+        if self.config.n_rot_state == 0:
+            return None, None
+        if self.config.use_complex:
+            mag = -torch.exp(self.A_log_mag.float())     # (d_inner, n_rot)
+            # keep cos(phase) >= 0 so A_real = mag * cos(phase) stays <= 0 (mag is negative): past
+            # |phase| = pi/2, A_real turns positive and exp(delta * A_real) overflows to NaN. The clamp
+            # is the identity inside (-pi/2, pi/2), so it only acts on an unstable model. Covers the
+            # scan and step(), which both call _compute_A.
+            _pmax = math.pi / 2 - 1e-4
+            phase = self.A_phase.float().clamp(-_pmax, _pmax)
+            return mag * torch.cos(phase), mag * torch.sin(phase)
+        return -torch.exp(self.A_log.float()), None
+
+    def _track_gate(self):
+        """Real signed eigenvalue for the tracking channels: (d_inner, n_track)."""
+        return torch.tanh(self.track_theta.float())
+
+    def forward(self, x):
+        """
+        Args:
+            x: (B, L, d_model)
+        Returns:
+            (B, L, d_model)
+        """
+        # Gate split
+        xz = self.in_proj(x)                     # (B, L, 2*d_inner)
+        x_branch, z = xz.chunk(2, dim=-1)        # each (B, L, d_inner)
+
+        # no Conv1d in Mamba-3: SiLU directly
+        x_branch = F.silu(x_branch)
+
+        # SSM: forward, plus a reversed pass when bidirectional
+        if not self.config.bidirectional:
+            y = self.ssm(x_branch)
+        elif (INFER_SCAN and getattr(self.config, "use_triton_scan", False) and x_branch.is_cuda
+              and not torch.is_grad_enabled()):
+            # both directions in one inference kernel reading the sequence in place. "exact" = the same
+            # recurrence and the same sums as the path below; "fast" = cos.approx in the rotation
+            from triton_scan import triton_scan_bidir_infer
+            delta, B, C = self._ssm_proj(x_branch)
+            A_real, A_imag = self._compute_A()
+            track = self._track_gate() if self.config.n_track_state > 0 else None
+            # "norot": exact, minus the cos(0) = 1 factor when every phase is exactly 0
+            rot = self._rot_live(A_imag) if INFER_SCAN in ("norot", "norotf") else True
+            # "norotf": norot with the epilogue below fused into the scan kernel, in the compiled forward
+            # only (it reproduces torch.compile's fused epilogue; eager rounds silu(z) to bf16 and keeps norot's path)
+            if INFER_SCAN == "norotf" and not rot and torch.compiler.is_compiling():
+                from triton_scan import triton_scan_bidir_fused_infer
+                return self.out_proj(triton_scan_bidir_fused_infer(
+                    delta, x_branch, B.sum(dim=-1), C.sum(dim=-1), A_real, track, self.config.n_rot_state,
+                    self.config.d_state, z, self.D))
+            ys = triton_scan_bidir_infer(delta, x_branch, B.sum(dim=-1), C.sum(dim=-1), A_real, A_imag,
+                                         track, self.config.n_rot_state, self.config.d_state,
+                                         fast=INFER_SCAN == "fast", rot=rot)
+            y = (ys[0] + x_branch * self.D) + (ys[1] + x_branch * self.D)
+            y = y - x_branch * self.D
+        else:
+            # per-token projections commute with time reversal, so project once and flip the results:
+            # bit-identical to ssm(flip(x)) at half the projection cost
+            delta, B, C = self._ssm_proj(x_branch)
+            A_real, A_imag = self._compute_A()
+            y = self._selective_scan_trapezoidal(
+                x_branch, delta, A_real, A_imag, B, C, self.D)
+            y = y + self._selective_scan_trapezoidal(
+                x_branch.flip(1), delta.flip(1), A_real, A_imag,
+                B.flip(1), C.flip(1), self.D).flip(1)
+            # each scan adds its own u * D skip; drop one to match the causal path and step()
+            y = y - x_branch * self.D
+
+        # Gated output
+        z = F.silu(z)
+        output = y * z
+        output = self.out_proj(output)
+
+        return output
+
+    def forward_with_state(self, x):
+        """
+        Like forward() but also returns the final recurrent state (h, dBu_last)
+        so a caller can continue the sequence via step(). Used to prime an MCTS
+        / line-evaluation cache from a full board encoding.
+
+        Returns: (output_seq (B,L,d_model), (h_last, dBu_last))
+        """
+        xz = self.in_proj(x)
+        x_branch, z = xz.chunk(2, dim=-1)
+        x_branch = F.silu(x_branch)
+        y, state = self.ssm(x_branch, return_state=True)
+        z = F.silu(z)
+        return self.out_proj(y * z), state
+
+    def _ssm_proj(self, u):
+        """Per-token SSM parameter projections: u -> (delta, B, C)."""
+        config = self.config
+        batch, L, _ = u.shape
+        n = config.d_state
+        p = config.mimo_p
+
+        x_dbl = self.x_proj(u)  # (B, L, dt_rank + 2*n*p)
+        dt_raw, B_raw, C_raw = x_dbl.split(
+            [config.dt_rank, n * p, n * p], dim=-1
+        )
+        if config.use_bcnorm:
+            B_raw = self.b_norm(B_raw)
+            C_raw = self.c_norm(C_raw)
+        B = B_raw.view(batch, L, n, p)      # MIMO: (B, L, n, p)
+        C = C_raw.view(batch, L, n, p)
+        delta = F.softplus(self.dt_proj(dt_raw))  # (B, L, d_inner)
+        return delta, B, C
+
+    def ssm(self, u, return_state=False):
+        """
+        Selective SSM with exponential-trapezoidal discretization:
+            h[t] = dA[t] * h[t-1] + 0.5 * (dB[t]*u[t] + dA[t]*dB[t-1]*u[t-1])
+        """
+        delta, B, C = self._ssm_proj(u)
+        A_real, A_imag = self._compute_A()
+        return self._selective_scan_trapezoidal(
+            u, delta, A_real, A_imag, B, C, self.D, return_state=return_state
+        )
+
+    def _selective_scan_trapezoidal(self, u, delta, A_real, A_imag, B, C, D,
+                                    return_state=False):
+        """
+        Exponential-trapezoidal selective scan.
+
+        Euler (Mamba-1):
+            h[t] = dA * h[t-1] + dB * u[t]
+
+        Trapezoidal (Mamba-3):
+            h[t] = dA * h[t-1] + 0.5*(dB_t*u_t + dA_t * dB_{t-1}*u_{t-1})
+
+        The trapezoidal rule blends the current and previous inputs (2nd-order accurate).
+        """
+        batch, L, d_inner = u.shape
+        config = self.config
+
+        # (B, L, N) contractions; no (B, L, D, N) tensor here
+        B_contracted = B.sum(dim=-1)            # (B, L, N)
+        C_contracted = C.sum(dim=-1)            # (B, L, N)
+        track = self._track_gate() if config.n_track_state > 0 else None  # (D, n_track)
+
+        # fused Triton scan (same recurrence), without the final state
+        if getattr(config, "use_triton_scan", False) and u.is_cuda and not return_state:
+            from triton_scan import HAS_TRITON, triton_trapezoidal_scan
+            if HAS_TRITON:
+                y = triton_trapezoidal_scan(
+                    u=u, delta=delta, B_contracted=B_contracted,
+                    C_contracted=C_contracted, A_real=A_real, A_imag=A_imag,
+                    track=track, n_rot=config.n_rot_state, n_state=config.d_state)
+                return y + u * D
+
+        # fused Triton scan for cache priming (return_state, no grad): the kernel saves chunk-boundary
+        # states, and the exact final (h, dBu_last) comes from a reference scan of the last <= CHUNK
+        # tokens from there. Any failure falls back to the reference scan.
+        if (getattr(config, "use_triton_scan", False) and u.is_cuda
+                and return_state and not torch.is_grad_enabled()):
+            try:
+                from triton_scan import HAS_TRITON, triton_scan_with_state
+                if HAS_TRITON:
+                    y_k, h0, d0, s_last = triton_scan_with_state(
+                        delta=delta, u=u, B_contracted=B_contracted,
+                        C_contracted=C_contracted, A_real=A_real, A_imag=A_imag,
+                        track=track, n_rot=config.n_rot_state,
+                        n_state=config.d_state)
+                    _, h_f, dBu_f = self._scan_chunk(
+                        delta[:, s_last:], u[:, s_last:],
+                        B_contracted[:, s_last:], C_contracted[:, s_last:],
+                        h0, d0, A_real, A_imag, track)
+                    return y_k + u * D, (h_f, dBu_f)
+            except Exception:
+                pass    # fall back to the reference scan below
+
+        # chunk-streaming reference scan: the same result as one full-length scan, with only a
+        # (B, CHUNK, d_inner, d_state) working set at a time. In training each chunk is also
+        # gradient-checkpointed, so backward holds one chunk's intermediates at a time.
+        use_ckpt = (config.scan_checkpoint and self.training
+                    and torch.is_grad_enabled())
+        h = torch.zeros((batch, d_inner, config.d_state),
+                        device=u.device, dtype=torch.float32)   # carry state
+        dBu_prev_last = None                                     # carry for trapezoid
+        ys = []
+        for s in range(0, L, SCAN_CHUNK):
+            e = min(s + SCAN_CHUNK, L)
+            args = (delta[:, s:e], u[:, s:e], B_contracted[:, s:e],
+                    C_contracted[:, s:e], h, dBu_prev_last, A_real, A_imag, track)
+            if use_ckpt:
+                y_c, h, dBu_prev_last = torch.utils.checkpoint.checkpoint(
+                    self._scan_chunk, *args, use_reentrant=False)
+            else:
+                y_c, h, dBu_prev_last = self._scan_chunk(*args)
+            ys.append(y_c)
+
+        y = torch.cat(ys, dim=1) + u * D
+
+        if return_state:
+            # (h_last, dBu_last) - the exact state step() expects to continue from.
+            return y, (h, dBu_prev_last)
+        return y
+
+    def _scan_chunk(self, delta_c, u_c, B_c, C_c, h, dBu_prev, A_real, A_imag, track):
+        """
+        One chunk of the streaming trapezoidal scan:
+            h[t] = g[t]*h[t-1] + 0.5*(dBu[t] + g[t]*dBu[t-1])
+        starting from carry state `h` (and `dBu_prev`, the previous token's input
+        contribution; None means zeros for the very first chunk).
+
+        Separate so training can recompute it chunk by chunk in backward (torch.utils.checkpoint).
+
+        Returns: (y_c (B,c,d_inner), h_last (B,d_inner,N), dBu_last (B,d_inner,N))
+        """
+        batch, c, d_inner = u_c.shape
+
+        # fp32 recurrence, as in the Triton path: in bf16, repeated near-1 gate products (the
+        # tracking channels especially) lose mantissa
+        delta_c = delta_c.float()
+        u_c = u_c.float()
+        B_c = B_c.float()
+        C_c = C_c.float()
+
+        # gates_c : (B, c, D, N)
+        groups = []
+        if A_real is not None:
+            dec = torch.exp(einsum(delta_c, A_real, 'b l d, d n -> b l d n'))
+            if A_imag is not None:
+                dec = dec * torch.cos(einsum(delta_c, A_imag, 'b l d, d n -> b l d n'))
+            groups.append(dec)
+        if track is not None:
+            groups.append(track.view(1, 1, d_inner, -1).expand(batch, c, d_inner, -1))
+        gates_c = groups[0] if len(groups) == 1 else torch.cat(groups, dim=-1)
+
+        # dBu_c : (B, c, D, N)
+        dBu_c = einsum(delta_c, B_c, 'b l d, b l n -> b l d n') * u_c.unsqueeze(-1)
+        if dBu_prev is None:
+            dBu_prev = torch.zeros_like(dBu_c[:, 0])
+        dBu_prev_c = torch.cat([dBu_prev.unsqueeze(1), dBu_c[:, :-1]], dim=1)
+        tokens_c = 0.5 * dBu_c + 0.5 * gates_c * dBu_prev_c
+
+        # fold the carried state into the first token: h[t] = g[t]*h[t-1] + x[t] with h[-1] = carry is
+        # the same recurrence as h[-1] = 0 with x[0] += g[0]*carry, and needs no gate-cumprod tensor
+        # (saves autograd memory)
+        tok0 = tokens_c[:, 0] + gates_c[:, 0] * h.to(gates_c.dtype)
+        tokens_c = torch.cat([tok0.unsqueeze(1), tokens_c[:, 1:]], dim=1)
+
+        h_c = parallel_scan(gates_c, tokens_c)                # (B, c, D, N)
+        y_c = torch.einsum('bldn,bln->bld', h_c, C_c)
+        return y_c, h_c[:, -1], dBu_c[:, -1]
+
+    def step(self, x_t, state=None):
+        """
+        Single-token recurrent update. O(1) in sequence length.
+
+        Computes the same recurrence as the parallel scan, so a cached state can
+        be extended one move at a time without reprocessing the sequence.
+
+        Args:
+            x_t:   (B, d_model) - one token embedding
+            state: (h, dBu_prev) from a previous step, or None to start fresh.
+                   h:        (B, d_inner, n)  - compressed SSM state
+                   dBu_prev: (B, d_inner, n)  - previous input contribution
+                             (needed for the trapezoidal blend)
+        Returns:
+            out:       (B, d_model)
+            new_state: (h, dBu_prev)
+        """
+        config = self.config
+        n = config.d_state
+        p = config.mimo_p
+        B = x_t.shape[0]
+
+        xz = self.in_proj(x_t)                         # (B, 2*d_inner)
+        x_branch, z = xz.chunk(2, dim=-1)
+        x_branch = F.silu(x_branch)                    # u_t : (B, d_inner)
+
+        x_dbl = self.x_proj(x_branch)                  # (B, dt_rank + 2*n*p)
+        dt_raw, B_raw, C_raw = x_dbl.split(
+            [config.dt_rank, n * p, n * p], dim=-1
+        )
+        if config.use_bcnorm:
+            B_raw = self.b_norm(B_raw)
+            C_raw = self.c_norm(C_raw)
+
+        B_mat = B_raw.view(B, n, p)
+        C_mat = C_raw.view(B, n, p)
+        delta = F.softplus(self.dt_proj(dt_raw))       # (B, d_inner)
+
+        A_real, A_imag = self._compute_A()             # (d_inner, n_rot) or None
+
+        # real gate per state group, as in the parallel scan
+        gate_groups = []
+        if A_real is not None:
+            dA_decay = torch.exp(delta.unsqueeze(-1) * A_real.unsqueeze(0))  # (B, d_inner, n_rot)
+            if A_imag is not None:
+                dA_decay = dA_decay * torch.cos(delta.unsqueeze(-1) * A_imag.unsqueeze(0))
+            gate_groups.append(dA_decay)
+        if config.n_track_state > 0:
+            tg = self._track_gate()                    # (d_inner, n_track)
+            gate_groups.append(tg.unsqueeze(0).expand(B, config.d_inner, -1))
+        gates_t = gate_groups[0] if len(gate_groups) == 1 else torch.cat(gate_groups, dim=-1)
+
+        B_contracted = B_mat.sum(dim=-1)               # (B, n)
+        # fp32 state even under autocast, as in the scan
+        gates_t = gates_t.float()
+        dBu_t = ((delta * x_branch).unsqueeze(-1)
+                 * B_contracted.unsqueeze(1)).float()  # (B, d_inner, n)
+
+        if state is None:
+            h = torch.zeros(B, config.d_inner, n, device=x_t.device, dtype=torch.float32)
+            dBu_prev = torch.zeros_like(dBu_t)
+        else:
+            h, dBu_prev = state
+            h = h.float()
+            dBu_prev = dBu_prev.float()
+
+        tokens_t = 0.5 * dBu_t + 0.5 * gates_t * dBu_prev
+        h = gates_t * h + tokens_t                     # (B, d_inner, n)
+
+        C_contracted = C_mat.sum(dim=-1)               # (B, n)
+        y = torch.einsum('bdn,bn->bd', h, C_contracted.float())  # (B, d_inner)
+        y = y + x_branch * self.D
+
+        z = F.silu(z)
+        out = self.out_proj(y * z)
+        return out, (h, dBu_t)
+
+
+class Mamba(nn.Module):
+    """Mamba-3 backbone: embedding, n_layer pre-norm residual Mamba3Blocks, final norm."""
+
+    def __init__(self, config: MambaConfig):
+        super().__init__()
+        self.config = config
+        self.grad_checkpoint = getattr(config, "grad_checkpoint", False)
+
+        self.embedding = nn.Embedding(config.vocab_size, config.d_model)
+        self.layers = nn.ModuleList([
+            nn.ModuleDict({
+                "mixer": Mamba3Block(config),
+                "norm": RMSNorm(config.d_model),
+            })
+            for _ in range(config.n_layer)
+        ])
+        self.norm_f = RMSNorm(config.d_model)
+
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module):
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            scale = getattr(module, "_residual_scale", None)
+            if scale is not None:
+                module.weight.data.mul_(scale)   # depth-scaled residual projection
+            if module.bias is not None:
+                if not getattr(module.bias, "_no_reinit", False):
+                    nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+    def forward(self, input_ids, input_embeds=None):
+        """
+        Args:
+            input_ids:    (B, L) token indices (ignored if input_embeds given)
+            input_embeds: (B, L, d_model) optional precomputed embeddings
+        Returns:
+            (B, L, d_model) hidden states
+        """
+        x = input_embeds if input_embeds is not None else self.embedding(input_ids)
+
+        for layer in self.layers:
+            mixer, norm = layer["mixer"], layer["norm"]
+            if self.grad_checkpoint and self.training and x.requires_grad:
+                # Recompute the (memory-heavy) mixer in the backward pass.
+                x = x + torch.utils.checkpoint.checkpoint(
+                    lambda inp, m=mixer, nm=norm: m(nm(inp)),
+                    x, use_reentrant=False,
+                )
+            else:
+                x = x + mixer(norm(x))
+
+        x = self.norm_f(x)
+        return x
+
+    def init_cache(self, batch_size, device):
+        """Create an empty per-layer SSM cache."""
+        return [None] * len(self.layers)
+
+    def step(self, token_id=None, cache=None, input_embed=None, apply_final_norm=True):
+        """
+        Process one token, returning its hidden state and the updated cache.
+
+        Requires a causal model (config.bidirectional=False); a bidirectional scan
+        has no valid left-to-right recurrence.
+
+        Args:
+            token_id:    (B,) or (B,1) token indices (ignored if input_embed given)
+            cache:       list of per-layer states (from a previous step) or None
+            input_embed: (B, d_model) optional precomputed token embedding
+            apply_final_norm: apply norm_f to the returned hidden state
+        Returns:
+            hidden:    (B, d_model)
+            new_cache: updated per-layer state list
+        """
+        assert not self.config.bidirectional, "step() requires a causal model"
+        if input_embed is not None:
+            x = input_embed
+        else:
+            if token_id.dim() == 2:
+                token_id = token_id.squeeze(1)
+            x = self.embedding(token_id)               # (B, d_model)
+
+        if cache is None:
+            cache = [None] * len(self.layers)
+
+        new_cache = []
+        for i, layer in enumerate(self.layers):
+            residual = x
+            normed = layer["norm"](x)
+            delta, new_state = layer["mixer"].step(normed, cache[i])
+            x = residual + delta
+            new_cache.append(new_state)
+
+        if apply_final_norm:
+            x = self.norm_f(x)
+        return x, new_cache
+
+    def prime_cache(self, input_ids):
+        """
+        Run the full parallel forward once to warm an SSM cache, then return
+        (final_hidden, cache) so subsequent moves extend via O(1) step().
+
+        Entry point for MCTS / line evaluation: encode the board once (parallel
+        scan), then step through candidate moves.
+        """
+        assert not self.config.bidirectional, "prime_cache() requires a causal model"
+        cur = self.embedding(input_ids)                # (B, L, d_model)
+        cache = []
+        for layer in self.layers:
+            normed = layer["norm"](cur)
+            mixed, state = layer["mixer"].forward_with_state(normed)
+            cur = cur + mixed
+            cache.append(state)
+        final = self.norm_f(cur[:, -1, :])
+        return final, cache

@@ -1,0 +1,17 @@
+# Python dependencies. The Rust core (gm/core_rs) is built separately: see README.md.
+torch>=2.1.0
+numpy>=1.24.0
+einops>=0.7.0
+chess>=1.10.0
+
+# dataset conversion (parquet, jsonl.zst, csv)
+pandas>=2.0.0
+pyarrow>=14.0.0
+fastparquet>=2026.5.0
+zstandard>=0.22.0
+tqdm>=4.66.0
+
+# HTTP API in engine/main.py (optional)
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.0

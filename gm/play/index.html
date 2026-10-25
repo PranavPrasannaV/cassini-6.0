@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MARS-GM</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;500;600;700&family=Source+Sans+3:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  /* color tokens: deep ink with gold accents */
+  :root {
+    --color-primary: #1E1B4B;
+    --color-secondary: #312E81;
+    --color-accent: #CA8A04;
+    --color-background: #0F0F23;
+    --color-foreground: #F8FAFC;
+    --color-muted: #27273B;
+    --color-border: #4338CA;
+    --color-destructive: #EF4444;
+    --sq-light: #3B3880;
+    --sq-dark: #1E1B4B;
+    --text-dim: #A5A3C9;
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --font-head: "Lexend", system-ui, sans-serif;
+    --font-body: "Source Sans 3", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--color-background); color: var(--color-foreground);
+    font-family: var(--font-body); }
+  body { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; overflow-x: hidden; }
+  .app { width: min(1100px, 100%); display: grid; gap: 28px;
+    grid-template-columns: 22px minmax(280px, 640px) minmax(260px, 1fr); align-items: start; }
+
+  /* the win-probability spine: the human's chances, gold from the bottom */
+  .spine { height: 100%; min-height: 280px; border-radius: 11px; background: var(--color-muted);
+    position: relative; overflow: hidden; border: 1px solid var(--color-secondary); }
+  .spine .fill { position: absolute; left: 0; right: 0; bottom: 0; height: 50%;
+    background: var(--color-accent); transition: height 600ms var(--ease); }
+  .spine .mid { position: absolute; left: 0; right: 0; top: 50%; height: 1px;
+    background: var(--color-background); opacity: .6; }
+
+  .stage { position: relative; }
+  .stage::before { content: ""; position: absolute; inset: -18px; border-radius: 26px;
+    background: radial-gradient(closest-side, rgba(202, 138, 4, .22), transparent 70%);
+    opacity: 0; transition: opacity 400ms var(--ease); pointer-events: none; }
+  .stage.thinking::before { opacity: 1; animation: breathe 1.8s ease-in-out infinite; }
+  @keyframes breathe { 50% { opacity: .45; } }
+
+  .board { position: relative; display: grid; grid-template-columns: repeat(8, 1fr);
+    grid-template-rows: repeat(8, 1fr);
+    aspect-ratio: 1; border-radius: 10px; overflow: hidden; border: 1px solid var(--color-secondary);
+    user-select: none; }
+  .sq { position: relative; display: grid; place-items: center; cursor: pointer;
+    font-size: clamp(26px, 6.2vw, 58px); line-height: 1; }
+  .sq.l { background: var(--sq-light); }
+  .sq.d { background: var(--sq-dark); }
+  .sq.last::after { content: ""; position: absolute; inset: 0; background: var(--color-accent); opacity: .22; }
+  .sq.sel::after { content: ""; position: absolute; inset: 0; box-shadow: inset 0 0 0 3px var(--color-accent); }
+  .sq.chk { background: radial-gradient(circle, var(--color-destructive) 0%, transparent 70%), var(--sq-dark); }
+  .sq.tgt::before { content: ""; position: absolute; width: 26%; height: 26%; border-radius: 50%;
+    background: var(--color-accent); opacity: .55; }
+  .sq.tgt.cap::before { width: 86%; height: 86%; background: none; border: 4px solid var(--color-accent); opacity: .7; }
+  .pc { position: relative; z-index: 1; transition: transform 160ms var(--ease); }
+  .sq:hover .pc { transform: scale(1.06); }
+  .pc.w { color: var(--color-foreground); -webkit-text-stroke: 1px #1a1838; }
+  .pc.b { color: #0B0A1C; -webkit-text-stroke: 1px #8E8BC4; }
+  .coord { position: absolute; font: 600 11px var(--font-head); opacity: .55; }
+  .coord.f { right: 4px; bottom: 2px; } .coord.r { left: 4px; top: 2px; }
+
+  .panel { display: flex; flex-direction: column; gap: 18px; }
+  h1 { margin: 0; font: 700 34px/1 var(--font-head); letter-spacing: -.02em; }
+  h1 span { color: var(--color-accent); }
+  .sub { margin: 6px 0 0; color: var(--text-dim); font-size: 15px; }
+  .net { margin: 8px 0 0; font: 600 13px var(--font-head); color: var(--color-accent); }
+  .label { font: 600 12px var(--font-head); letter-spacing: .08em; text-transform: uppercase;
+    color: var(--text-dim); margin-bottom: 8px; }
+  .seg { display: grid; grid-template-columns: repeat(3, 1fr); background: var(--color-muted);
+    border-radius: 10px; padding: 4px; gap: 4px; }
+  .seg button, .row button { font: 600 14px var(--font-head); color: var(--color-foreground);
+    background: transparent; border: 0; border-radius: 7px; padding: 9px 6px; cursor: pointer;
+    transition: background 200ms var(--ease), transform 150ms var(--ease); }
+  .seg button:hover { background: var(--color-secondary); }
+  .seg button.on { background: var(--color-accent); color: var(--color-background); }
+  .seg button:active, .row button:active { transform: scale(.97); }
+  .hint { color: var(--text-dim); font-size: 13px; margin-top: 6px; min-height: 1.2em; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row button { background: var(--color-primary); border: 1px solid var(--color-secondary); padding: 10px 14px; }
+  .row button:hover { border-color: var(--color-accent); }
+  .row button.go { background: var(--color-accent); color: var(--color-background); border-color: var(--color-accent); }
+  button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+  .readout { background: var(--color-primary); border: 1px solid var(--color-secondary);
+    border-radius: 12px; padding: 14px 16px; }
+  .big { font: 700 30px var(--font-head); }
+  .big small { font: 500 14px var(--font-body); color: var(--text-dim); margin-left: 6px; }
+  .stats { display: flex; gap: 18px; margin-top: 6px; color: var(--text-dim); font-size: 14px; }
+  .status { font: 600 15px var(--font-head); margin-top: 10px; min-height: 1.3em; }
+  .status.think { color: var(--color-accent); }
+  .moves { background: var(--color-muted); border-radius: 12px; padding: 10px 12px; max-height: 260px;
+    overflow: auto; display: grid; grid-template-columns: 34px 1fr 1fr; gap: 4px 8px;
+    font: 500 15px var(--font-body); }
+  .moves .n { color: var(--text-dim); }
+  .moves .cur { color: var(--color-accent); font-weight: 600; }
+
+  .promo { position: absolute; inset: 0; display: none; place-items: center; z-index: 5;
+    background: rgba(15, 15, 35, .7); }
+  .promo.show { display: grid; }
+  .promo div { display: flex; gap: 8px; background: var(--color-primary); padding: 12px;
+    border-radius: 12px; border: 1px solid var(--color-accent); }
+  .promo button { font-size: 44px; background: var(--color-muted); border: 0; border-radius: 8px;
+    width: 64px; height: 64px; cursor: pointer; color: var(--color-foreground); }
+
+  @media (max-width: 900px) {
+    .app { grid-template-columns: 12px minmax(0, 1fr); gap: 14px; }
+    .panel { grid-column: 1 / -1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<main class="app">
+  <div class="spine" aria-label="your winning chances"><div class="fill" id="fill"></div><div class="mid"></div></div>
+  <div class="stage" id="stage">
+    <div class="board" id="board" role="grid" aria-label="chess board"></div>
+    <div class="promo" id="promo"><div id="promoBtns"></div></div>
+  </div>
+  <section class="panel">
+    <div>
+      <h1>MARS<span>-GM</span></h1>
+      <p class="sub">A Mamba evaluator with MARS search.</p>
+      <p class="net" id="net"></p>
+    </div>
+    <div>
+      <div class="label">Strength</div>
+      <div class="seg" id="levels">
+        <button data-l="instinct">Instinct</button>
+        <button data-l="puct">PUCT-RS</button>
+        <button data-l="puct+">PUCT-RS+</button>
+        <button data-l="mars">MARS</button>
+        <button data-l="mars+">MARS+</button>
+      </div>
+      <div class="hint" id="levelHint"></div>
+    </div>
+    <div>
+      <div class="label">New game</div>
+      <div class="row">
+        <button class="go" data-c="white">Play white</button>
+        <button data-c="black">Play black</button>
+        <button id="undo">Take back</button>
+        <button id="flip">Flip board</button>
+      </div>
+    </div>
+    <div class="readout">
+      <div class="label">Engine</div>
+      <div class="big" id="pct">50%<small>your chances</small></div>
+      <div class="stats"><span id="etime">-</span><span id="evals">-</span><span id="enote"></span></div>
+      <div class="status" id="status"></div>
+    </div>
+    <div>
+      <div class="label">Moves</div>
+      <div class="moves" id="moves"></div>
+    </div>
+  </section>
+</main>
+<script>
+const GLYPH = { k: "♚", q: "♛", r: "♜", b: "♝", n: "♞", p: "♟" };
+const HINTS = {
+  "instinct": "The network's first instinct, no search. Instant.",
+  "puct": "PUCT-RS, the frozen 3190 engine's search, 5 s a move. On a laptop CPU it sees far fewer positions than on the A100, so it plays well below 3190.",
+  "puct+": "PUCT-RS, 15 s a move. Stronger, still well below its A100 strength.",
+  "mars": "MARS search, light budget (96 rollouts). Needs the GPU: about a minute a move on a laptop CPU.",
+  "mars+": "MARS at the match setting (192 rollouts, depth 6), the ~2585 engine. GPU: 1-2 s a move.",
+};
+let S = null, sel = null, flipped = false, poll = null, pendingPromo = null;
+
+function parseFen(fen) {
+  const rows = fen.split(" ")[0].split("/"), b = {};
+  rows.forEach((row, i) => { let f = 0;
+    for (const ch of row) {
+      if (/\d/.test(ch)) { f += +ch; continue; }
+      b["abcdefgh"[f] + (8 - i)] = ch; f++;
+    } });
+  return b;
+}
+function sqName(r, f) { return "abcdefgh"[f] + (r + 1); }
+
+function render() {
+  if (!S) return;
+  const pos = parseFen(S.fen), board = document.getElementById("board");
+  board.innerHTML = "";
+  const humanBlack = S.human === "black";
+  const fromBottom = flipped ? !humanBlack : humanBlack;
+  const targets = sel ? S.legal.filter(m => m.slice(0, 2) === sel).map(m => m.slice(2, 4)) : [];
+  const last = S.lastmove ? [S.lastmove.slice(0, 2), S.lastmove.slice(2, 4)] : [];
+  const kingSq = S.check ? Object.keys(pos).find(k => pos[k] === (S.turn === "white" ? "K" : "k")) : null;
+  for (let i = 0; i < 64; i++) {
+    const r = fromBottom ? Math.floor(i / 8) : 7 - Math.floor(i / 8);
+    const f = fromBottom ? 7 - (i % 8) : i % 8;
+    const name = sqName(r, f), p = pos[name];
+    const d = document.createElement("div");
+    d.className = "sq " + (((r + f) % 2) ? "l" : "d");
+    if (last.includes(name)) d.classList.add("last");
+    if (name === sel) d.classList.add("sel");
+    if (name === kingSq) d.classList.add("chk");
+    if (targets.includes(name)) { d.classList.add("tgt"); if (p) d.classList.add("cap"); }
+    if (p) { const s = document.createElement("span");
+      s.className = "pc " + (p === p.toUpperCase() ? "w" : "b"); s.textContent = GLYPH[p.toLowerCase()];
+      d.appendChild(s); }
+    if ((i % 8) === 0) { const c = document.createElement("span"); c.className = "coord r"; c.textContent = r + 1; d.appendChild(c); }
+    if (Math.floor(i / 8) === 7) { const c = document.createElement("span"); c.className = "coord f"; c.textContent = "abcdefgh"[f]; d.appendChild(c); }
+    d.onclick = () => click(name, pos);
+    board.appendChild(d);
+  }
+  document.getElementById("stage").classList.toggle("thinking", S.thinking);
+  document.querySelectorAll("#levels button").forEach(b => b.classList.toggle("on", b.dataset.l === S.level));
+  document.getElementById("levelHint").textContent = HINTS[S.level];
+  document.getElementById("net").textContent = "Network: " + (S.net || "?");
+  const v = S.engine.value;
+  const pct = v == null ? 50 : Math.round(50 * (1 + v));
+  document.getElementById("fill").style.height = pct + "%";
+  document.getElementById("pct").innerHTML = `${pct}%<small>your chances</small>`;
+  document.getElementById("etime").textContent = S.engine.time == null ? "-" : `${S.engine.time}s`;
+  document.getElementById("evals").textContent = S.engine.evals == null ? "-" : `${S.engine.evals} positions`;
+  document.getElementById("enote").textContent = S.engine.note || "";
+  const st = document.getElementById("status");
+  st.className = "status" + (S.thinking ? " think" : "");
+  st.textContent = S.over ? `Game over: ${S.result}` : S.thinking ? "MARS is thinking..." :
+    (S.turn === S.human ? "Your move" : "");
+  const mv = document.getElementById("moves"); mv.innerHTML = "";
+  for (let i = 0; i < S.moves.length; i += 2) {
+    const n = document.createElement("span"); n.className = "n"; n.textContent = (i / 2 + 1) + ".";
+    mv.append(n);
+    [S.moves[i], S.moves[i + 1]].forEach((m, j) => { const s = document.createElement("span");
+      s.textContent = m || ""; if (i + j === S.moves.length - 1) s.className = "cur"; mv.append(s); });
+  }
+  mv.scrollTop = mv.scrollHeight;
+}
+
+function click(name, pos) {
+  if (!S || S.thinking || S.over) return;
+  if (sel) {
+    const opts = S.legal.filter(m => m.slice(0, 4) === sel + name);
+    if (opts.length > 1) { askPromo(opts); return; }
+    if (opts.length === 1) { send(opts[0]); return; }
+  }
+  const mine = S.legal.some(m => m.slice(0, 2) === name);
+  sel = mine ? name : null; render();
+}
+function askPromo(opts) {
+  const box = document.getElementById("promoBtns"); box.innerHTML = "";
+  ["q", "r", "b", "n"].forEach(p => { const u = opts.find(m => m.endsWith(p)); if (!u) return;
+    const b = document.createElement("button"); b.textContent = GLYPH[p];
+    b.onclick = () => { document.getElementById("promo").classList.remove("show"); send(u); };
+    box.appendChild(b); });
+  document.getElementById("promo").classList.add("show");
+}
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: "POST", body: JSON.stringify(body) } : {});
+  return r.json();
+}
+async function send(uci) { sel = null; S = await api("/api/move", { uci }); render(); watch(); }
+function watch() {
+  clearInterval(poll);
+  poll = setInterval(async () => { S = await api("/api/state"); render();
+    if (!S.thinking) clearInterval(poll); }, 400);
+}
+document.querySelectorAll("#levels button").forEach(b => b.onclick = async () => {
+  S = await api("/api/level", { level: b.dataset.l }); render(); });
+document.querySelectorAll("[data-c]").forEach(b => b.onclick = async () => {
+  flipped = false; S = await api("/api/new", { color: b.dataset.c, level: S ? S.level : "puct" });
+  render(); watch(); });
+document.getElementById("undo").onclick = async () => { S = await api("/api/undo", {}); render(); watch(); };
+document.getElementById("flip").onclick = () => { flipped = !flipped; render(); };
+(async () => { S = await api("/api/state"); render(); watch(); })();
+</script>
+</body>
+</html>
