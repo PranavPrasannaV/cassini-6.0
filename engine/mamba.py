@@ -52,6 +52,15 @@ class MambaConfig:
     mimo_p: int = 4             # MIMO input/output channels
     use_bcnorm: bool = True     # RMSNorm on B,C projections
     bc_bias: bool = False       # Mamba-3's learnable B/C bias after BCNorm, init 1
+    # (gm/model.py grouped_mamba only; 1 / 0 = v1): bc_groups B/C sets, one per scan channel group instead of
+    # one shared by every channel; rope_pairs = the complex state as data-dependent RoPE on B/C (rope_proj step x
+    # rope_omega frequency, accumulated along each ray) on the first 2 x rope_pairs decay states
+    bc_groups: int = 1
+    rope_pairs: int = 0
+    rope_bound: float = 0.0     # > 1 = rope step rope_bound x sigmoid (bounded, init 1); 0 = v1 softplus
+    # (grouped_mamba only; False = v1): true MIMO, channel d mixes the mimo_p B / C vectors with its own weights
+    # mimo_s / mimo_c (init 1 = the summed B / C of v1) instead of every channel reading their sum
+    mimo_mix: bool = False
 
     # Negative-eigenvalue tracking channels: the last n_track_state states use a real, signed,
     # time-invariant eigenvalue tanh(theta) in (-1, 1). Values near -1 flip sign each step, so they
@@ -161,7 +170,7 @@ class Mamba3Block(nn.Module):
 
         # output: dt_rank + B (n*p) + C (n*p); B/C cover all n states
         # the bias stands in for the removed Conv1d
-        ssm_proj_size = config.dt_rank + n * p * 2
+        ssm_proj_size = config.dt_rank + n * p * 2 * config.bc_groups
         self.x_proj = nn.Linear(d_inner, ssm_proj_size, bias=True)
 
         self.dt_proj = nn.Linear(config.dt_rank, d_inner, bias=True)
@@ -214,6 +223,28 @@ class Mamba3Block(nn.Module):
         # residual-stream projection to std 0.02/sqrt(2*n_layer) so activations
         # don't grow with depth.
         self.out_proj._residual_scale = (2 * config.n_layer) ** -0.5
+        if config.rope_pairs:
+            assert 2 * config.rope_pairs <= n_rot, "rope_pairs: pairs of decay states"
+            # the rotation step per square and B/C set: softplus(bias) = 1 with zero weights at init (a plain RoPE
+            # along each ray to start; data-dependent as the weights learn)
+            self.rope_proj = nn.Linear(d_inner, config.bc_groups, bias=True)
+            self.rope_proj._zero_init = True
+            with torch.no_grad():
+                self.rope_proj.weight.zero_()
+                # rope_bound B: B sigmoid(-log(B - 1)) = 1; v1: softplus(log(e - 1)) = 1
+                assert not config.rope_bound or config.rope_bound > 1, "rope_bound: > 1 (step 1 at init)"
+                self.rope_proj.bias.fill_(-math.log(config.rope_bound - 1.0) if config.rope_bound
+                                          else math.log(math.e - 1.0))
+            self.rope_proj.bias._no_reinit = True
+            # frequencies in rad per unit step: pi (a sign flip per step: parity), pi / 2, pi / 4, ...
+            self.rope_omega = nn.Parameter(torch.tensor([math.pi / 2 ** k for k in range(config.rope_pairs)])
+                                           .repeat(config.bc_groups, 1))
+        if config.mimo_mix:
+            assert p > 1, "mimo_mix needs mimo_p > 1"
+            # channel d's state reads sum_p mimo_s[d, p] B_p and is read out by sum_q mimo_c[d, q] C_q (rank p per
+            # channel); all ones = the summed B / C every channel shared before
+            self.mimo_s = nn.Parameter(torch.ones(d_inner, p))
+            self.mimo_c = nn.Parameter(torch.ones(d_inner, p))
 
     def _rot_live(self, A_imag):
         """For INFER_SCAN "norot": False only if every A_imag entry is exactly 0 (see the A_phase comment),
@@ -255,6 +286,10 @@ class Mamba3Block(nn.Module):
         """Real signed eigenvalue for the tracking channels: (d_inner, n_track)."""
         return torch.tanh(self.track_theta.float())
 
+    def _plain(self):
+        assert self.config.bc_groups == 1 and not self.config.rope_pairs and not self.config.mimo_mix,\
+            "bc_groups / rope_pairs / mimo_mix run only in gm/model.py grouped_mamba (the ray scan modes)"
+
     def forward(self, x):
         """
         Args:
@@ -262,6 +297,7 @@ class Mamba3Block(nn.Module):
         Returns:
             (B, L, d_model)
         """
+        self._plain()
         xz = self.in_proj(x)                     # (B, L, 2*d_inner)
         x_branch, z = xz.chunk(2, dim=-1)        # each (B, L, d_inner)
 
@@ -336,18 +372,22 @@ class Mamba3Block(nn.Module):
         n = config.d_state
         p = config.mimo_p
 
-        x_dbl = self.x_proj(u)  # (B, L, dt_rank + 2*n*p)
+        G = config.bc_groups
+        x_dbl = self.x_proj(u)  # (B, L, dt_rank + 2*n*p*G)
         dt_raw, B_raw, C_raw = x_dbl.split(
-            [config.dt_rank, n * p, n * p], dim=-1
+            [config.dt_rank, n * p * G, n * p * G], dim=-1
         )
+        if G > 1:                           # one B/C set per scan channel group, each normed on its own
+            B_raw = B_raw.view(batch, L, G, n * p)
+            C_raw = C_raw.view(batch, L, G, n * p)
         if config.use_bcnorm:
             B_raw = self.b_norm(B_raw)
             C_raw = self.c_norm(C_raw)
         if config.bc_bias:                  # cast so B / C keep their dtype (bf16 under autocast)
             B_raw = B_raw + self.b_bias.to(B_raw.dtype)
             C_raw = C_raw + self.c_bias.to(C_raw.dtype)
-        B = B_raw.view(batch, L, n, p)      # MIMO: (B, L, n, p)
-        C = C_raw.view(batch, L, n, p)
+        B = B_raw.view(batch, L, n, p) if G == 1 else B_raw.view(batch, L, G, n, p)   # MIMO: (B, L, [G,] n, p)
+        C = C_raw.view(batch, L, n, p) if G == 1 else C_raw.view(batch, L, G, n, p)
         delta = F.softplus(self.dt_proj(dt_raw))  # (B, L, d_inner)
         return delta, B, C
 
@@ -358,6 +398,7 @@ class Mamba3Block(nn.Module):
 
         The second-order rule uses both the current and the previous input.
         """
+        self._plain()
         delta, B, C = self._ssm_proj(u)
         A_real, A_imag = self._compute_A()
         return self._selective_scan_trapezoidal(
@@ -523,6 +564,7 @@ class Mamba3Block(nn.Module):
         p = config.mimo_p
         B = x_t.shape[0]
 
+        self._plain()
         xz = self.in_proj(x_t)                         # (B, 2*d_inner)
         x_branch, z = xz.chunk(2, dim=-1)
         x_branch = F.silu(x_branch)                    # u_t : (B, d_inner)

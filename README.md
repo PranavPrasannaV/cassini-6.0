@@ -6,11 +6,16 @@ layers. Some identifiers in the code still carry that name (the `ChessMamba` cla
 `CM_*` environment variables). Version 6.0 was first published as Saturn 6.0 and renamed, since another
 engine already has that name.
 
-Current version: **Cassini 6.0** (network v6, training step 1,200,000).
+Current version: **Cassini 6.1** (network v6, training step 1,200,000). 6.1 runs the same network and
+search as 6.0 and evaluates the network faster: float16 with float16 accumulation on Ampere and newer
+GPUs, and fused GPU kernels (`gm/cmkern.py`) for the network's elementwise steps. On an A100 one
+evaluation call of 64 positions takes 9.5 ms against 15.0 ms in 6.0. In a simulation of an RTX 4080
+laptop GPU (run on an A100, with each engine's time scaled to that card's measured speed), 6.1 scored
++9 =89 -2 against 6.0 in 100 games at equal time (about +24 Elo, 95% interval +5 to +44).
 
 ## Strength
 
-Cassini 6.0 played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) on one NVIDIA H100. Conditions:
+Cassini 6.0 (the same network as 6.1) played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) on one NVIDIA H100. Conditions:
 120 s + 1 s per game, 80 openings from an 8-move book, each played with both colours. The result was
 160 games, +0 =146 -14 (45.6%), about 30 Elo below Stockfish (95% interval -46 to -15). These are not
 CCRL conditions, so this is not a rating estimate.
@@ -45,6 +50,8 @@ gm/                  the current engine
   puct_rs.py         the PUCT search used by the release
   mars_tree.py, mars_gm.py, mars_wm.py, world_model.py   tree search with a learned world model (experimental)
   eval_graph.py      CUDA-graphed batched evaluator
+  cmkern.py          fused inference kernels (CUDA C compiled to PTX, loaded through the CUDA driver);
+                     cmkern.ptx is the prebuilt PTX
   core_rs/           Rust tree and rules core (gmcore)
   core_rs_next/      development version of the Rust core
   data/              dataset builders: ChessBench map/reduce, BT4 labelling, Lc0 chunk conversion,
@@ -84,8 +91,10 @@ Tested with Python 3.12, PyTorch 2.14.1 (CUDA 13.0), python-chess 1.11.2, NumPy 
    ```
 
 UCI options: `WeightsFile`, `SyzygyPath`, `Device`, `MoveOverhead`, `CUDAGraphs`, `Compile`,
-`UCI_Chess960` and `Precision`. `Precision` defaults to bf16 on Ampere and newer and fp16 on older
-cards. `gm/release/pkg/README.txt` describes each option and the Windows package.
+`UCI_Chess960`, `Precision` and `FusedKernels`. `Precision` defaults to fp16acc (float16 with float16
+accumulation) on Ampere and newer and fp16 on older cards. `FusedKernels` (default on) uses
+`gm/cmkern.py`'s kernels, which are checked against PyTorch's results at start-up and turned off
+if anything differs. `gm/release/pkg/README.txt` describes each option and the Windows package.
 
 ## Windows package
 

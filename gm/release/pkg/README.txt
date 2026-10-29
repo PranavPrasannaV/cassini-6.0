@@ -1,11 +1,11 @@
-Cassini 6.0
+Cassini 6.1
 ==========
 
 A UCI chess engine for NVIDIA GPUs: Monte-Carlo tree search (PUCT) guided by a 188-million-parameter
 neural network, a transformer (15 layers, width 1024, 32 attention heads over the 64 squares). Earlier
 versions of the engine were called ChessMamba and used Mamba state-space layers.
 
-  Version      6.0 (network v6, training step 1,200,000)
+  Version      6.1 (network v6, training step 1,200,000; the same network as 6.0, evaluated faster)
   Author       pranavprasannav
   Licence      GPL-3.0-or-later (COPYING.txt; the complete source code is in src\)
 
@@ -15,11 +15,12 @@ Requirements
 - Windows 10 or 11, 64-bit.
 - An NVIDIA GPU of the Turing generation or newer: GeForce RTX 20xx / GTX 16xx and later, or a data-centre
   card such as the T4, A100 or H100. The bundled PyTorch has no code for older cards (GTX 10xx and before).
-  On Ampere or newer (RTX 30xx / 40xx / 50xx, RTX A-series, A100, H100) the network runs in bfloat16, the
-  precision behind every published result. Turing cards have no bfloat16 hardware, so on them it runs in
-  float16 (the Precision option). float16 was checked against bfloat16 on an A100: nothing overflows,
-  it is closer to full 32-bit precision than bfloat16 is, and 60 of 60 searches of 4,000 nodes chose
-  the same move (scores within 12 centipawns). It has not been run on a Turing card itself.
+  On Ampere or newer (RTX 30xx / 40xx / 50xx, RTX A-series, A100, H100) the network runs in float16 with
+  float16 matrix accumulation (Precision fp16acc, new in 6.1), which GeForce cards compute at twice the
+  rate of 32-bit accumulation. Turing cards run it in float16 with 32-bit accumulation. Both were checked
+  against bfloat16 (the precision of 6.0 and of the published results) on an A100: nothing overflows and
+  both are closer to full 32-bit precision than bfloat16 is. float16 has not been run on a Turing card
+  itself.
 - NVIDIA driver 580 or newer. The bundled PyTorch is built for CUDA 13.0, and its CUDA libraries are
   included, so no CUDA toolkit is needed.
 - The Microsoft Visual C++ 2015-2022 Redistributable (x64). Most PCs already have it:
@@ -52,12 +53,16 @@ UCI options
   Compile        false (default). torch.compile needs Triton, which Windows does not have.
   UCI_Chess960   Chess960 / FRC castling. Castling is then sent and read as the king moving onto its own
                  rook's square, as the UCI convention for Chess960 requires.
-  Precision      auto (default): bfloat16 on Ampere or newer GPUs, the precision all the published results
-                 used, and float16 on older GPUs (Turing), which have no bfloat16 hardware. bf16 or fp16
-                 forces one.
+  Precision      auto (default): fp16acc (float16 with float16 accumulation) on Ampere or newer GPUs, and
+                 fp16 on older GPUs (Turing). bf16 (6.0's default, the precision of the published
+                 results), fp16 or fp16acc forces one.
+  FusedKernels   true (default, new in 6.1): the engine's own fused GPU kernels for the network's
+                 elementwise steps. They are checked against PyTorch's results when the engine starts and
+                 turned off automatically if anything differs or fails to load (the start-up info line
+                 says "fused kernels on" or "off"). false turns them off.
 Hash, Threads and Ponder are not used. The search runs on one CPU thread plus the GPU, and its memory is
 fixed (an evaluation cache of 300,000 positions). Changes to WeightsFile, Device, SyzygyPath, CUDAGraphs,
-Compile or Precision after the first "isready" are ignored until the engine is restarted.
+Compile, Precision or FusedKernels after the first "isready" are ignored until the engine is restarted.
 
 Supported: go wtime / btime / winc / binc / movestogo, go movetime, go nodes, go infinite, stop, and isready
 during a search. "go ponder" is treated as an infinite search until stop or ponderhit, so please play with
@@ -81,6 +86,17 @@ games against the same Stockfish on an A100: +0 =4 -6).
 
 Strength depends on the GPU: the engine searches in proportion to the network evaluations the card
 delivers per second. A slower card searches less and plays weaker; by how much has not been measured.
+
+
+Changes in 6.1
+--------------
+The network and the search are 6.0's. 6.1 evaluates the network faster: float16 with float16 accumulation
+on Ampere or newer GPUs (Precision auto) and fused GPU kernels (FusedKernels). On an A100 one evaluation
+call of 64 positions takes 9.5 ms against 15.0 ms in 6.0, 1.57 times as fast, with the same move chosen
+for 99.8% of positions by the policy and 98.6% by the move values. In a simulation of an RTX 4080 laptop
+GPU (run on an A100, with each engine's time scaled to that card's measured speed), 6.1 scored +9 =89 -2
+against 6.0 in 100 games at equal time (about +24 Elo, 95% interval +5 to +44). It has not yet been timed
+on a GeForce card itself.
 
 
 How it was made

@@ -2,7 +2,7 @@
 
     python verify_archive.py ARCHIVE --published ARCHIVE.sha256 --weights-sha W.sha256 --json OUT.json
 
-ARCHIVE is Cassini-6.0-windows.zip or .7z (py7zr for the 7z). Checks: the archive's SHA-256 against the published
+ARCHIVE is Cassini-X.Y-windows.zip or .7z (the root folder Cassini-X.Y/ from its name) (py7zr for the 7z). Checks: the archive's SHA-256 against the published
 .sha256; every member's CRC (zip testzip / 7z test); the files a Windows start needs; the weights inside against the release
 weights' SHA-256; every MANIFEST.json hash against the file in the archive; the embeddable Python's ._pth. Concurrent
 builds can leave one build's archive beside another's .sha256, so if the contents pass but only the hash differs, it
@@ -10,7 +10,7 @@ writes ARCHIVE.sha256.new (the archive's real hash) for the caller to publish. E
 """
 import argparse, hashlib, io, json, sys
 
-ROOT = "Cassini-6.0/"
+ROOT = "Cassini-6.0/"      # set from the archive name in main()
 NEED = ["cassini.exe", "cassini.py", "selftest.bat", "selftest.py", "README.txt", "COPYING.txt", "THIRD_PARTY.txt",
         "MANIFEST.json", "weights/cassini-v6-1200000.pt", "python/python.exe", "python/python312.dll",
         "python/python312._pth", "python/python312.zip", "python/Lib/site-packages/torch/__init__.py",
@@ -34,6 +34,11 @@ def main():
     ap.add_argument("--weights-sha", required=True)
     ap.add_argument("--json", required=True)
     a = ap.parse_args()
+    global ROOT
+    import os, re
+    m = re.match(r"(Cassini-[0-9.]+)-windows\.(zip|7z)$", os.path.basename(a.archive))
+    if m:
+        ROOT = m.group(1) + "/"
     out = {"archive": a.archive, "ok": False}
     out["sha256"] = file_sha(a.archive)
     try:

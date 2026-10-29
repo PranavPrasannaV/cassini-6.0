@@ -1,11 +1,13 @@
-"""Cassini 6: the UCI entry of the released engine.
+"""Cassini 6.1: the UCI entry of the released engine.
 
 The search is gm/puct_rs.py with --timed --reuse --togo 20 --nncache 300000 (Clock v1, batch 64, cpuct 1.8, leaf q,
 most-visited root move) and the v6 weights (EMA at step 1,200,000). This file adds the release plumbing:
   - uciok at once; the network loads at the first isready (after the GUI's setoption lines), not before uciok;
   - options WeightsFile, SyzygyPath, Device, MoveOverhead, CUDAGraphs, Compile, UCI_Chess960 (Chess960 / FRC
-    castling: gmcore.set_chess960 + mars_tree.CHESS960; off = standard chess), Precision (auto = bf16 on compute
-    capability >= 8.0, else fp16: model.amp_dtype / CM_AMP_DTYPE);
+    castling: gmcore.set_chess960 + mars_tree.CHESS960; off = standard chess), Precision (auto = fp16acc, fp16 with
+    fp16 GEMM accumulation, on compute capability >= 8.0 when this torch has the switch, else bf16 there; fp16 before
+    Ampere: model.amp_dtype / CM_AMP_DTYPE), FusedKernels (6.1: CM_FUSE level 4, gm/cmkern.py's fused elementwise
+    kernels, checked against the PyTorch ops at load and level 2 on any failure; false = level 2);
   - weights in a tensors-only file read with torch.load(weights_only=True) (no pickled code);
   - go nodes / go infinite / stop / isready during a search (a reader thread; the search gets a deadline object
     that also trips on stop, see Deadline);
@@ -24,7 +26,7 @@ warnings.filterwarnings("ignore")       # keep stderr quiet: some GUIs treat eng
 # evaluator environment, set before torch and the model load; the scan settings only reach Mamba layers (v6 is all
 # attention), and CM_BF16W is turned off again on a CPU (no autocast there)
 for _k, _v in (("CM_SCAN_INFER", "norot"), ("CM_SCAN_BD", "16"), ("CM_SCAN_WARPS", "1"), ("CM_SCAN_STAGES", "1"),
-               ("CM_BF16W", "1")):
+               ("CM_BF16W", "1"), ("CM_FUSE", "4")):
     os.environ.setdefault(_k, _v)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,10 +35,14 @@ SRC = os.path.join(HERE, "src", "gm") if os.path.isdir(os.path.join(HERE, "src",
 sys.path.insert(0, os.path.join(SRC, "data"))
 sys.path.insert(0, SRC)
 
-NAME, VERSION, AUTHOR = "Cassini", "6.0", "pranavprasannav"
+NAME, VERSION, AUTHOR = "Cassini", "6.1", "pranavprasannav"
 WEIGHTS = os.path.join(HERE, "weights", "cassini-v6-1200000.pt")
 # search settings: puct_rs.py main() defaults plus the release flags
 SIMS, BATCH, CPUCT, TOGO, MAX_BUDGET, NNCACHE = 4000, 64, 1.8, 20, 100000, 300000
+# CM_BATCH (test hook): the search batch for the equal-time batch A/B (relbuild.sh stage batchab);
+# unset = 64, the shipped setting
+BATCH = int(os.environ.get("CM_BATCH", BATCH))
+CPUCT = float(os.environ.get("CM_CPUCT", CPUCT))   # CM_CPUCT: the same kind of test hook; unset = 1.8, as shipped
 
 _out = threading.Lock()
 
@@ -123,7 +129,8 @@ def load_net(path, device):
 class Engine:
     def __init__(self):
         self.opt = {"WeightsFile": WEIGHTS, "SyzygyPath": "", "Device": "auto", "MoveOverhead": 0,
-                    "CUDAGraphs": True, "Compile": False, "UCI_Chess960": False, "Precision": "auto"}
+                    "CUDAGraphs": True, "Compile": False, "UCI_Chess960": False, "Precision": "auto",
+                    "FusedKernels": True}
         self.eng = self.clock = None
         self.board = None
         self.searching = None           # the Deadline of the search in progress
@@ -139,7 +146,8 @@ class Engine:
             "option name CUDAGraphs type check default true",
             "option name Compile type check default false",
             "option name UCI_Chess960 type check default false",
-            "option name Precision type combo default auto var auto var bf16 var fp16",
+            "option name Precision type combo default auto var auto var bf16 var fp16 var fp16acc",
+            "option name FusedKernels type check default true",
             "uciok")
 
     def setoption(self, words):
@@ -153,7 +161,8 @@ class Engine:
         key = next((k for k in self.opt if k.lower() == name.lower()), None)
         if key is None:
             return                          # unknown options (Hash, Threads, Ponder, ...) are ignored
-        if self.eng is not None and key in ("WeightsFile", "Device", "CUDAGraphs", "Compile", "SyzygyPath", "Precision"):
+        if self.eng is not None and key in ("WeightsFile", "Device", "CUDAGraphs", "Compile", "SyzygyPath", "Precision",
+                                            "FusedKernels"):
             say(f"info string {key} changes after start-up need an engine restart; ignored")
             return
         if isinstance(self.opt[key], bool):
@@ -167,13 +176,15 @@ class Engine:
                 pass
         elif key == "Precision":
             v = val.strip().lower()
-            self.opt[key] = v if v in ("auto", "bf16", "fp16") else "auto"
+            self.opt[key] = v if v in ("auto", "bf16", "fp16", "fp16acc") else "auto"
         else:
             self.opt[key] = "" if val.strip() in ("", "<empty>") else val.strip()
 
     def start(self):
         if self.eng is not None:
             return
+        if not self.opt["FusedKernels"]:
+            os.environ["CM_FUSE"] = "2"     # before the first import of model (it reads CM_FUSE once)
         import chess
         import torch
         from mars_gm import Clock
@@ -185,8 +196,22 @@ class Engine:
             cc = torch.cuda.get_device_capability(device)
             say(f"info string GPU {torch.cuda.get_device_name(device)} (compute capability {cc[0]}.{cc[1]})")
             prec = self.opt["Precision"]
-            if prec not in ("bf16", "fp16"):
-                prec = "bf16" if cc >= (8, 0) else "fp16"   # no bf16 tensor cores before Ampere: fp16 there
+            if prec not in ("bf16", "fp16", "fp16acc"):
+                # Ampere and later: fp16 with fp16 GEMM accumulation (closer to fp32 than bf16 on the release weights;
+                # GeForce cards run it at twice the fp32-accumulate rate), bf16 if this torch lacks the switch;
+                # before Ampere: fp16 (no bf16 tensor cores)
+                if cc >= (8, 0):
+                    prec = "fp16acc" if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation") else "bf16"
+                else:
+                    prec = "fp16"
+            if prec == "fp16acc":
+                # fp16 with cuBLAS fp16 accumulation (opt-in): GeForce cards run fp16-accumulate GEMMs at twice the
+                # fp32-accumulate rate; needs torch >= 2.7
+                if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                else:
+                    say("info string WARNING: this torch has no fp16 accumulation; running Precision fp16")
+                    prec = "fp16"
             os.environ["CM_AMP_DTYPE"] = prec   # read by model.amp_dtype: the weight cast and every autocast
             if prec == "bf16" and cc < (8, 0):
                 say("info string WARNING: bf16 on a GPU before Ampere is emulated and slow; Precision fp16 is faster")
@@ -203,7 +228,7 @@ class Engine:
         compile_mode = "default" if (self.opt["Compile"] and device.type == "cuda" and has_triton()) else ""
         graphs = bool(self.opt["CUDAGraphs"]) and device.type == "cuda"
         self.eng = PuctRS(model, device, sims=SIMS, batch=BATCH, cpuct=CPUCT, syzygy=syz_dir, graphs=graphs,
-                          reuse=True, compile=compile_mode, compile_buckets=(64,), leaf="q", nncache=NNCACHE)
+                          reuse=True, compile=compile_mode, compile_buckets=(BATCH,), leaf="q", nncache=NNCACHE)
         try:
             self.eng.warmup()
         except Exception as e:
@@ -211,13 +236,20 @@ class Engine:
                 raise
             say(f"info string CUDA graph capture failed ({type(e).__name__}: {e}); running without graphs")
             self.eng = PuctRS(model, device, sims=SIMS, batch=BATCH, cpuct=CPUCT, syzygy=syz_dir, graphs=False,
-                              reuse=True, compile="", compile_buckets=(64,), leaf="q", nncache=NNCACHE)
+                              reuse=True, compile="", compile_buckets=(BATCH,), leaf="q", nncache=NNCACHE)
             self.eng.warmup()
         self.clock = Clock(SIMS, max_budget=MAX_BUDGET, togo=TOGO)
         self.set960()
         self.board = self.board or chess.Board(chess960=self.c960)
+        import model as _M
+        if device.type != "cuda" or _M.FUSE < 4:
+            kern = f"level {_M.FUSE}"
+        else:
+            ok = bool(_M._cmkern) and any(v == "ok" for v in _M._cmkern.STATUS.values())
+            kern = "on" if ok else "off (level 2)"
         say(f"info string {NAME} {VERSION}: {npar / 1e6:.1f}M parameters on {dev} ({prec}), graphs {graphs}, "
-            f"compile {bool(compile_mode)}, Syzygy {syz_dir or 'none'}, ready in {time.time() - t0:.1f} s")
+            f"compile {bool(compile_mode)}, fused kernels {kern}, Syzygy {syz_dir or 'none'}, "
+            f"ready in {time.time() - t0:.1f} s")
 
     @property
     def c960(self):

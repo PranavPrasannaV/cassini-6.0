@@ -237,6 +237,65 @@ def _scan1(blk, u, delta, Bc, Cc, Ar, Ai, tk, keep=None):
 # analytic backward (triton_scan_rays_train) instead of per-group gathers, scans, flips and scatters; same forward
 # bits (it is the ray inference kernel)
 RAY_TRAIN = os.environ.get("CM_RAY_TRAIN") == "1"
+# CM_RAY_INFER2 (opt-in, the ray inference path with INFER_SCAN set): "1" = triton_scan_rays_infer2 (both directions
+# of a ray in one program; the same bits); "f" = that kernel with the block's epilogue fused in, in the compiled
+# forward only (it reproduces torch.compile's fused epilogue; eager rounds silu(z) to bf16 and keeps "1"'s path)
+RAY_INFER2 = os.environ.get("CM_RAY_INFER2", "")
+# CM_RAY_TRAIN2=1 (opt-in): CM_RAY_TRAIN's op with the K1 / K2 kernels (triton_scan_rays_train2: the summed output,
+# a backward that keeps each ray's states in registers); groups without per-sample orders, exclusive read or reset
+RAY_TRAIN2 = os.environ.get("CM_RAY_TRAIN2") == "1"
+# CM_FUSE (opt-in; inference only, plain attention layers): fewer elementwise passes per layer, for GPUs
+# without torch.compile (Windows has no Triton). 1 = the casts each Linear's autocast would make are folded into the ops
+# that write those tensors (the same bits out); 2 = also FiLM as one addcmul and the RMSNorms through F.rms_norm (fused
+# kernels; outputs within fp32 rounding); 3 = also the two residual adds folded into the projection GEMMs (cuBLAS adds
+# the fp32 residual in its epilogue: x + h W^T with the product never rounded to bf16; CUDA, autocast-dtype weights);
+# 4 = level 2 with cmkern.py's fused CUDA kernels (residual + norm2, residual, FiLM, SwiGLU: PTX through the driver API,
+# checked against the PyTorch ops at load; level 2 wherever they are off). Read at call time; unset / 0 = as before
+FUSE = int(os.environ.get("CM_FUSE", "0") or 0)
+_cmkern = None
+
+
+def kern_ready(dev):
+    """CM_FUSE 4: cmkern's kernels loaded and checked on dev (loaded on first use, never inside a CUDA-graph capture)."""
+    global _cmkern
+    if _cmkern is None:
+        try:
+            import cmkern as _ck
+        except Exception as e:                               # noqa: BLE001 (no cmkern.py: level 2)
+            print(f"cmkern: not importable ({type(e).__name__}: {e}); CM_FUSE level 2 instead", file=sys.stderr)
+            _cmkern = False
+            return False
+        _cmkern = _ck
+    if _cmkern is False:
+        return False
+    if (not _cmkern.ready(dev) and dev not in _cmkern.STATUS and dev not in _cmkern._D
+            and not torch.cuda.is_current_stream_capturing()):
+        _cmkern.load(dev)
+    return _cmkern.ready(dev)
+
+
+def residual_linear(x, a, w):
+    """CM_FUSE >= 3: x + F.linear(a, w) (no bias) for an fp32 residual stream x: one addmm with out_dtype fp32 when a and
+    w are both the autocast dtype on CUDA, else the plain sum (as forward() computes it)."""
+    if (FUSE == 3 and x.is_cuda and x.dtype == torch.float32 and a.dtype == w.dtype
+            and a.dtype in (torch.bfloat16, torch.float16)
+            and not (a.dtype == torch.float16 and getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False))):
+        with torch.autocast(device_type="cuda", enabled=False):
+            y = torch.addmm(x.reshape(-1, x.shape[-1]), a.reshape(-1, a.shape[-1]), w.t(), out_dtype=torch.float32)
+        return y.view(x.shape)
+    return x + F.linear(a, w)
+
+
+def ray_runs(groups):
+    """[(c0, c1, S, Lr)] per channel group -> the same list with consecutive groups of equal ray count S and longest
+    ray Lr merged (one triton_scan_rays_infer2 launch each)."""
+    runs = []
+    for c0, c1, S, Lr in groups:
+        if runs and runs[-1][1] == c0 and runs[-1][2:] == (S, Lr):
+            runs[-1] = (runs[-1][0], c1, S, Lr)
+        else:
+            runs.append((c0, c1, S, Lr))
+    return runs
 
 
 def excl_tables(groups, d_inner):
@@ -278,6 +337,89 @@ def excl_read(yf, yb, excl):
             + yb.gather(1, nxt.unsqueeze(0).expand(Bn, -1, -1)) * nm)
 
 
+def rope_rotate(t, ang):
+    """t (B, L, N) with its first 2K entries rotated in pairs (2k, 2k + 1) by -ang (B, L, K): R(-a) = [[c, s], [-s, c]].
+    Returns fp32."""
+    K = ang.shape[-1]
+    c, s = torch.cos(ang), torch.sin(ang)
+    a, b = t[..., 0:2 * K:2].float(), t[..., 1:2 * K:2].float()
+    rot = torch.stack([c * a + s * b, c * b - s * a], -1).flatten(-2)
+    return torch.cat([rot, t[..., 2 * K:].float()], -1)
+
+
+def _grouped_bc(blk, x, xb, z, delta, Bc, Cc, A_real, A_imag, track, groups, rt):
+    """grouped_mamba with one B/C set per channel group (bc_groups; Bc, Cc (B, L, G, N)) and / or the complex state
+    as data-dependent RoPE (rope_pairs; Bc, Cc then may be the shared (B, L, N)). A complex diagonal SSM equals a real one
+    whose B and C are rotated by the running angle phi_t (Mamba-3); exact when both states of a pair decay alike, so A is
+    averaged within the rotated pairs. phi = the rotation step softplus(rope_proj(x)) accumulated along each of the group's
+    rays (ray_layout order, pads add 0), times rope_omega: rays of different families accumulate different angles, hence
+    one rotated B / C per group. The reversed scan reads the same rotated B / C: a valid reverse recurrence whose step
+    rotation is the forward one's, negated (v7/test_v7g.py checks both against explicit complex recurrences).
+    mimo_mix: Bc, Cc unsummed (..., N, P), P x P scans per group mixed per channel by mimo_s / mimo_c
+    (gm/test_v7h.py).
+    Each group scans with its own B / C: the fused ray op on a one-group table (on CUDA with any of CM_RAY_TRAIN,
+    CM_RAY_TRAIN2, CM_SCAN_INFER: exact, and its forward is the ray inference kernel, so no grad is fine too) or the
+    reference."""
+    cfg = blk.config
+    Bn = x.shape[0]
+    K = cfg.rope_pairs
+    # mimo_mix: Bc, Cc arrive unsummed (B, L, [G,] N, P); channel d's output is sum_{p,q} mimo_s[d, p] mimo_c[d, q] x
+    # (the scan with B_p read out by C_q), the scan being linear in its input: P x P scans per group
+    P = cfg.mimo_p if cfg.mimo_mix else 0
+    if K:
+        ap = A_real[:, :2 * K].reshape(-1, K, 2).mean(-1, keepdim=True).expand(-1, K, 2).reshape(-1, 2 * K)
+        A_real = torch.cat([ap, A_real[:, 2 * K:]], -1)
+        zr = blk.rope_proj(xb).float()                           # (B, L, bc_groups)
+        # rope_bound B: the step bounded in (0, B); 0 = v1's unbounded softplus
+        step = cfg.rope_bound * torch.sigmoid(zr) if cfg.rope_bound else F.softplus(zr)
+    fused = rt is not None and (RAY_TRAIN or RAY_TRAIN2 or bool(_MB.INFER_SCAN)) and cfg.use_triton_scan and x.is_cuda
+
+    def pad(t):
+        return torch.cat([t, t.new_zeros(Bn, 1, t.shape[-1])], 1)
+    ys = []
+    for j, (c0, c1, idx, S, Lr, where) in enumerate(groups):
+        gj = j if cfg.bc_groups > 1 else 0
+        bc = Bc[:, :, j] if cfg.bc_groups > 1 else Bc
+        cc = Cc[:, :, j] if cfg.bc_groups > 1 else Cc
+        bcs = [bc[..., i] for i in range(P)] if P else [bc]
+        ccs = [cc[..., i] for i in range(P)] if P else [cc]
+        if K:
+            s = pad(step[..., gj:gj + 1])[:, idx].view(Bn, S, Lr)
+            phi = s.cumsum(-1).reshape(Bn, S * Lr)[:, where]         # (B, 64): the running step along j's rays
+            ang = phi.unsqueeze(-1) * blk.rope_omega[gj].float()     # (B, 64, K)
+            bcs, ccs = [rope_rotate(t, ang) for t in bcs], [rope_rotate(t, ang) for t in ccs]
+        Ar, Ai, tk = (None if t is None else t[c0:c1] for t in (A_real, A_imag, track))
+        if fused:
+            from triton_scan import triton_scan_rays_train
+            yg = None
+            for pi, bp in enumerate(bcs):
+                for qi, cq in enumerate(ccs):
+                    y2 = triton_scan_rays_train(delta[..., c0:c1], xb[..., c0:c1], bp, cq, Ar, Ai, tk, cfg.n_rot_state,
+                                                cfg.d_state, rt[0][j:j + 1], rt[1][j:j + 1])
+                    t = y2[0] + y2[1]
+                    if P:
+                        t = t * (blk.mimo_s[c0:c1, pi] * blk.mimo_c[c0:c1, qi])
+                    yg = t if yg is None else yg + t
+            ys.append(yg + xb[..., c0:c1] * blk.D[c0:c1])
+            continue
+
+        def g(t):
+            return t[:, idx].reshape(Bn * S, Lr, t.shape[-1])
+        u, dl = g(pad(xb[..., c0:c1])), g(pad(delta[..., c0:c1]))
+        y = None
+        for pi, bp in enumerate([g(pad(t)) for t in bcs]):
+            for qi, cp in enumerate([g(pad(t)) for t in ccs]):
+                t = (_scan1(blk, u, dl, bp, cp, Ar, Ai, tk)
+                     + _scan1(blk, u.flip(1), dl.flip(1), bp.flip(1), cp.flip(1), Ar, Ai, tk).flip(1))
+                if P:
+                    t = t * (blk.mimo_s[c0:c1, pi] * blk.mimo_c[c0:c1, qi])
+                y = t if y is None else y + t
+        y = y + u * blk.D[c0:c1]
+        ys.append(y.reshape(Bn, S * Lr, c1 - c0)[:, where])
+    y = torch.cat(ys, -1) if len(ys) > 1 else ys[0]
+    return blk.out_proj(y * F.silu(z))
+
+
 def grouped_mamba(blk, x, groups, rt=None, excl=None, reset=None, pg=None):
     """Mamba3Block.forward (bidirectional) over the 64 squares with the scan split into channel
     groups [(c0, c1, idx, S, Lr, where)], each scanning S independent sequences of length Lr
@@ -299,6 +441,9 @@ def grouped_mamba(blk, x, groups, rt=None, excl=None, reset=None, pg=None):
     Bc, Cc = Bm.sum(-1), Cm.sum(-1)
     A_real, A_imag = blk._compute_A()
     track = blk._track_gate() if cfg.n_track_state > 0 else None
+    if cfg.bc_groups > 1 or cfg.rope_pairs or cfg.mimo_mix:
+        return _grouped_bc(blk, x, xb, z, delta, Bm if cfg.mimo_mix else Bc, Cm if cfg.mimo_mix else Cc, A_real, A_imag,
+                           track, groups, rt)
     if (rt is not None and _MB.INFER_SCAN and cfg.use_triton_scan and x.is_cuda
             and not torch.is_grad_enabled()):
         from triton_scan import triton_scan_rays_infer
@@ -308,6 +453,15 @@ def grouped_mamba(blk, x, groups, rt=None, excl=None, reset=None, pg=None):
                 dl, u, bc, cc, ar, ai, tk, cfg.n_rot_state, cfg.d_state, tb, ln, fast=_MB.INFER_SCAN == "fast",
                 rot=rot), delta, xb, Bc, Cc, A_real, A_imag, track, rt, pg, groups)
             return blk.out_proj((ys[0] + ys[1] + xb * blk.D) * F.silu(z))
+        if RAY_INFER2 and excl is None and reset is None:
+            from triton_scan import triton_scan_rays_infer2
+            runs = ray_runs([(g[0], g[1], g[3], g[4]) for g in groups])
+            args = (delta, xb, Bc, Cc, A_real, A_imag, track, cfg.n_rot_state, cfg.d_state, rt[0], rt[1], runs)
+            if RAY_INFER2 == "f" and torch.compiler.is_compiling():
+                return blk.out_proj(triton_scan_rays_infer2(*args, fast=_MB.INFER_SCAN == "fast", rot=rot,
+                                                            z=z, Dp=blk.D))
+            ys = triton_scan_rays_infer2(*args, fast=_MB.INFER_SCAN == "fast", rot=rot)
+            return blk.out_proj((ys + xb * blk.D) * F.silu(z))
         ys = triton_scan_rays_infer(delta, xb, Bc, Cc, A_real, A_imag, track, cfg.n_rot_state, cfg.d_state,
                                     rt[0], rt[1], fast=_MB.INFER_SCAN == "fast", rot=rot,
                                     **({"keep": reset} if reset is not None else {}))
@@ -315,6 +469,12 @@ def grouped_mamba(blk, x, groups, rt=None, excl=None, reset=None, pg=None):
             return blk.out_proj((excl_read(ys[0], ys[1], excl) + xb * blk.D) * F.silu(z))
         y = ys[0] + ys[1] + xb * blk.D
         return blk.out_proj(y * F.silu(z))
+    if (rt is not None and RAY_TRAIN2 and cfg.use_triton_scan and x.is_cuda and pg is None and excl is None
+            and reset is None):
+        from triton_scan import triton_scan_rays_train2
+        ys = triton_scan_rays_train2(delta, xb, Bc, Cc, A_real, A_imag, track, cfg.n_rot_state, cfg.d_state,
+                                     rt[0], rt[1], ray_runs([(g[0], g[1], g[3], g[4]) for g in groups]))
+        return blk.out_proj((ys + xb * blk.D) * F.silu(z))
     if rt is not None and RAY_TRAIN and cfg.use_triton_scan and x.is_cuda:
         from triton_scan import triton_scan_rays_train
         if pg is not None:
@@ -415,6 +575,26 @@ class GMConfig:
     ssd_ci: int = 0              # SSD per-channel input step, rank of its dt projection; 0 = the head's dt
     aux_heads: str = ""          # comma list of qst (short-term value bins) / opp (opponent-reply policy),
                                  # trained on Lc0 V7 rows, in extras=True outputs only; "" = v1
+    act_scan: int = 0            # width of the action-scan Q correction (ActScan) over the legal-move
+                                 # list, in extras=True outputs only (no inference path); 0 = v1
+    act_layers: int = 2          # ActScan layers
+    act_mix: int = 1             # ActScan's mixer: 1 = a bidirectional Mamba over the move list, 0 = none
+                                 # (the same tokens and MLPs per move: the control without the scan)
+    bc_groups: int = 1           # B/C sets per Mamba block: 1 = one shared by every channel, or one per
+                                 # ray-scan channel group (xknight: per family); ray scan modes only; 1 = v1
+    rope_pairs: int = 0          # Mamba-3's complex state as data-dependent RoPE on B/C, on this many pairs
+                                 # of decay states (_grouped_bc); ray scan modes only; 0 = v1
+    rope_bound: float = 0.0      # > 1 = the rope step is rope_bound x sigmoid(rope_proj(x)), bounded
+                                 # in (0, rope_bound), step 1 at init; 0 = v1's unbounded softplus
+    n_track: int = 0             # negative-eigenvalue tracking states per Mamba block (engine/mamba.py
+                                 # n_track_state: the last n_track of d_state); 0 = v1
+    mimo_mix: bool = False       # true MIMO, each channel mixes the mimo_p B / C vectors with its own weights
+                                 # (engine/mamba.py mimo_s / mimo_c, init 1 = v1's sum); ray scan modes only; False = v1
+    par_layers: str = ""         # attention layers (attn_layers' syntax) that also run a narrow bidirectional
+                                 # ray-scan Mamba block in parallel, its output summed with attention's; ray scan mode; "" = v1
+    par_width: int = 128         # HP: that block's inner width (d_inner; the layer's scan groups at this width)
+    los_bias: bool = False       # line-of-sight templates (los_templates) weighted per head and added to every
+                                 # attention layer's logits, weights zero-init; False = v1
 
 
 ML_BINS = 32
@@ -475,6 +655,40 @@ def attn_layer_set(spec, n_layer):
     return out
 
 
+LOS_DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1))   # (file, rank) steps
+LOS_K = 2 * len(LOS_DIRS)
+
+
+def los_table():
+    """(64, 8, 7) long: for square i and sliding direction d (LOS_DIRS), the squares from i along d in order, 64 past
+    the board's edge."""
+    t = torch.full((64, len(LOS_DIRS), 7), 64, dtype=torch.long)
+    for s in range(64):
+        for k, (df, dr) in enumerate(LOS_DIRS):
+            f, r, n = s % 8 + df, s // 8 + dr, 0
+            while 0 <= f < 8 and 0 <= r < 8:
+                t[s, k, n] = 8 * r + f
+                f, r, n = f + df, r + dr, n + 1
+    return t
+
+
+def los_onehot(tbl):
+    """(16, 64, 7, 64) float: [d, i, k, j] (and again at d + 8) = 1 when j is the k-th square from i along direction d."""
+    e = F.one_hot(tbl, 65)[..., :64].permute(1, 0, 2, 3).float()
+    return torch.cat([e, e], 0)
+
+
+def los_templates(pieces, tbl, E):
+    """HB: (B, 16, 64, 64) board templates from pieces (B, 64), tbl = los_table(), E = los_onehot(tbl). Channel d < 8:
+    vis_d[i, j] = 1 when j lies along LOS_DIRS[d] from i with every square strictly between empty; channel 8 + d: hit_d =
+    vis_d on an occupied j (the first piece met along d). Off-board slots count as occupied and map to no square."""
+    occ = (pieces != 0).float()
+    o = torch.cat([occ, torch.ones_like(occ[:, :1])], 1)[:, tbl].permute(0, 2, 1, 3)       # (B, 8, 64, 7)
+    empty = torch.cumprod(1.0 - o, -1)                                                     # slots 0..k all empty
+    vis = torch.cat([torch.ones_like(empty[..., :1]), empty[..., :-1]], -1)                # slots 0..k-1 all empty
+    return torch.einsum("bcik,cikj->bcij", torch.cat([vis, vis * o], 1), E)
+
+
 class AttnMixer(nn.Module):
     """Multi-head self-attention over the 64 squares (canonical a1..h8 order, as the residual stream
     keeps them) with Lc0's smolgen attention-logit bias (lczero-training tfprocess.py smolgen_weights; Chessformer's
@@ -483,7 +697,7 @@ class AttnMixer(nn.Module):
     every attention layer of the net (MambaGM.agen, passed in), plus a static learned 64x64 bias per head. Replaces its
     layer's Mamba mixer; the layer's FiLM, norms and MLP stay. QKV biases kept (BT1-BT4 keep them)."""
 
-    def __init__(self, d, heads, d_c=32, d_g=256):
+    def __init__(self, d, heads, d_c=32, d_g=256, los=False):
         super().__init__()
         assert d % heads == 0, (d, heads)
         self.h, self.dh, self.d_g = heads, d // heads, d_g
@@ -495,6 +709,8 @@ class AttnMixer(nn.Module):
         self.g2 = nn.Linear(d_g, heads * d_g)
         self.n2 = nn.LayerNorm(heads * d_g)
         self.static = nn.Parameter(torch.zeros(heads, 64, 64))
+        if los:                                              # HB: per-head weights of the 16 line-of-sight templates
+            self.los_w = nn.Parameter(torch.zeros(heads, LOS_K))
 
     def bias(self, h, gen):
         B = h.shape[0]
@@ -502,11 +718,27 @@ class AttnMixer(nn.Module):
         g = self.n2(F.silu(self.g2(g))).reshape(B, self.h, self.d_g)
         return gen(g).reshape(B, self.h, 64, 64) + self.static
 
-    def forward(self, h, gen):
+    def core(self, h, gen, los=None):
+        """The attention output before out_proj, (B, L, D)."""
         B, L, D = h.shape
         q, k, v = self.qkv(h).reshape(B, L, 3, self.h, self.dh).permute(2, 0, 3, 1, 4)
-        o = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias(h, gen).to(q.dtype))
-        return self.out_proj(o.transpose(1, 2).reshape(B, L, D))
+        if los is None and FUSE and not torch.is_grad_enabled():
+            # CM_FUSE: gen + static summed in fp32 as bias() does, written once in q's dtype (the same bits)
+            g = self.n1(F.silu(self.g1(self.compress(h).reshape(B, -1))))
+            gl = gen(self.n2(F.silu(self.g2(g))).reshape(B, self.h, self.d_g)).reshape(B, self.h, 64, 64)
+            mask = _cmkern.bias(gl, self.static) if FUSE >= 4 and gl.is_cuda and q.dtype == gl.dtype and kern_ready(gl.device) else None
+            if mask is None:
+                mask = torch.add(gl, self.static, out=torch.empty(gl.shape, dtype=q.dtype, device=gl.device))
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        elif los is None:
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias(h, gen).to(q.dtype))
+        else:                                                # HB: + the templates, weighted per head
+            b = self.bias(h, gen) + torch.einsum("hk,bkij->bhij", self.los_w.to(los.dtype), los)
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=b.to(q.dtype))
+        return o.transpose(1, 2).reshape(B, L, D)
+
+    def forward(self, h, gen, los=None):
+        return self.out_proj(self.core(h, gen, los))
 
 
 def ssd_family_masks(families):
@@ -633,7 +865,8 @@ class SSDMixer(nn.Module):
 
 
 class GMLayer(nn.Module):
-    def __init__(self, cfg: GMConfig, mcfg: MambaConfig, order, smolgen=False, groups=None, attn=False, ssd=False):
+    def __init__(self, cfg: GMConfig, mcfg: MambaConfig, order, smolgen=False, groups=None, attn=False, ssd=False,
+                 pcfg=None):
         super().__init__()
         self.ng = cfg.n_global
         self.norm1 = RMSNorm(cfg.d_model)
@@ -642,10 +875,14 @@ class GMLayer(nn.Module):
         # an attention layer has no Mamba block; its shared smolgen projection is MambaGM.agen, held
         # here in a list (not a submodule, so the state dict keeps one copy)
         self.attn, self._agen, self.ssd = None, None, None
+        self.pmamba = None
         if attn:
             assert not cfg.n_global, "attention layers: no global tokens"
-            self.attn = AttnMixer(cfg.d_model, cfg.attn_heads or cfg.d_model // 32)
+            self.attn = AttnMixer(cfg.d_model, cfg.attn_heads or cfg.d_model // 32, los=cfg.los_bias)
             self.mamba = None
+            if pcfg is not None:                             # HP: the parallel narrow ray-scan block
+                assert groups is not None, "par_layers need a ray scan mode"
+                self.pmamba = Mamba3Block(pcfg)
         elif ssd:                                            # Ray-SSD: the dual form of the ray scan
             assert groups is not None and not cfg.n_global, "SSD layers need a ray scan mode without global tokens"
             self.ssd = SSDMixer(cfg.d_model, mcfg.d_inner, [rays for _, _, rays in groups], cfg.ssd_hp, cfg.d_state,
@@ -653,6 +890,12 @@ class GMLayer(nn.Module):
             self.mamba = None
         else:
             self.mamba = Mamba3Block(mcfg)
+            if mcfg.bc_groups > 1 or mcfg.rope_pairs or mcfg.mimo_mix:
+                assert groups is not None and not cfg.n_global, "bc_groups / rope_pairs / mimo_mix: a ray scan mode"
+                assert mcfg.bc_groups in (1, len(groups)), "bc_groups: 1 or one per scan channel group"
+                assert not (cfg.excl_scan or cfg.ray_reset or cfg.perm_groups), "bc_groups / rope_pairs: plain groups"
+                assert not (mcfg.rope_pairs and cfg.phase_init), "rope_pairs: the RoPE is the rotation, A_phase stays 0"
+            assert not mcfg.rope_bound or (mcfg.rope_pairs and mcfg.rope_bound > 1), "rope_bound: > 1, with rope_pairs"
         self.norm2 = RMSNorm(cfg.d_model)
         self.mlp = SwiGLU(cfg.d_model, cfg.mlp_mult)
         self.smol = Smolgen(cfg.d_model) if smolgen else None
@@ -700,7 +943,67 @@ class GMLayer(nn.Module):
             assert groups is not None and not cfg.n_global, "ray_reset needs a ray scan mode without global tokens"
             self.register_buffer("reset_rc", reset_channels(groups, mcfg.d_inner, cfg.ray_reset), persistent=False)
 
-    def forward(self, x, gen=None, occ=None, perms=None):
+    def _rms(self, norm, x, odt):
+        """CM_FUSE: norm(x) (fp32 statistics, as RMSNorm) written in dtype odt."""
+        if FUSE >= 2:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                y = F.rms_norm(x.float(), (x.shape[-1],), norm.weight.float(), norm.eps)
+            return y if odt == y.dtype else y.to(odt)
+        x32 = x.float()
+        y = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + norm.eps)
+        w = norm.weight.float()
+        return y * w if odt == y.dtype else torch.mul(y, w, out=torch.empty(y.shape, dtype=odt, device=y.device))
+
+    def _forward_fused(self, x, los):
+        """CM_FUSE: forward() of a plain attention layer at inference. Level 1 writes the autocast dtype directly where
+        forward() writes fp32 that every consumer casts (the modulated stream and norm2's output; the value is computed
+        in fp32 and rounded once either way); level 2 adds addcmul / F.rms_norm; level 3 the residual GEMMs; level 4 cmkern's kernels."""
+        ac = torch.is_autocast_enabled(x.device.type)
+        dt = torch.get_autocast_dtype(x.device.type) if ac else x.dtype
+        if FUSE >= 4 and x.is_cuda and dt != x.dtype and kern_ready(x.device):
+            return self._forward_kern(x, los, dt)
+        h = self._rms(self.norm1, x, x.dtype)
+        s, b = self.film(h.mean(1, keepdim=True)).chunk(2, dim=-1)
+        if FUSE >= 2:
+            h = (torch.addcmul(b, h, 1 + s) if dt == h.dtype
+                 else torch.addcmul(b, h, 1 + s, out=torch.empty(h.shape, dtype=dt, device=h.device)))
+        else:
+            hm = h * (1 + s)
+            h = hm + b if dt == hm.dtype else torch.add(hm, b, out=torch.empty(hm.shape, dtype=dt, device=hm.device))
+        if FUSE == 3:
+            x = residual_linear(x, self.attn.core(h, self._agen[0], los), self.attn.out_proj.weight)
+            a, b2 = self.mlp.w12(self._rms(self.norm2, x, dt)).chunk(2, dim=-1)
+            return residual_linear(x, F.silu(a) * b2, self.mlp.w3.weight)
+        out = self.attn(h, self._agen[0]) if los is None else self.attn(h, self._agen[0], los)
+        x = x + out
+        return x + self.mlp(self._rms(self.norm2, x, dt))
+
+    def _forward_kern(self, x, los, dt):
+        """CM_FUSE 4: level 2's forward with cmkern's kernels (each returns None for a tensor it does not take: that op
+        runs as level 2 runs it)."""
+        K = _cmkern
+        h = self._rms(self.norm1, x, x.dtype)
+        f = self.film(h.mean(1, keepdim=True))
+        hm = K.film(h, f)
+        if hm is None:
+            s, b = f.chunk(2, dim=-1)
+            hm = torch.addcmul(b, h, 1 + s, out=torch.empty(h.shape, dtype=dt, device=h.device))
+        out = self.attn(hm, self._agen[0]) if los is None else self.attn(hm, self._agen[0], los)
+        r = K.addrms(x, out, self.norm2.weight, self.norm2.eps)
+        x, h2 = r if r is not None else (x + out, None)
+        ab = self.mlp.w12(h2 if h2 is not None else self._rms(self.norm2, x, dt))
+        m = K.swiglu(ab)
+        if m is None:
+            a, b2 = ab.chunk(2, dim=-1)
+            m = F.silu(a) * b2
+        m = self.mlp.w3(m)
+        xo = K.add(x, m)
+        return xo if xo is not None else x + m
+
+    def forward(self, x, gen=None, occ=None, perms=None, los=None):
+        if (FUSE and self.attn is not None and self.pmamba is None and self.dw is None and self.smol is None
+                and not self.ng and not torch.is_grad_enabled()):
+            return self._forward_fused(x, los)
         h = self.norm1(x)
         s, b = self.film(h.mean(1, keepdim=True)).chunk(2, dim=-1)
         h = h * (1 + s) + b
@@ -711,7 +1014,12 @@ class GMLayer(nn.Module):
         if self.ssd is not None:
             out = self.ssd(h, occ)
         elif self.attn is not None:
-            out = self.attn(h, self._agen[0])
+            out = self.attn(h, self._agen[0]) if los is None else self.attn(h, self._agen[0], los)
+            if self.pmamba is not None:                      # HP: + the parallel ray scan (this layer's groups, par_width)
+                out = out + grouped_mamba(self.pmamba, h, [(c0, c1, getattr(self, f"g_idx{j}"), S, Lr,
+                                                            getattr(self, f"g_where{j}"))
+                                                           for j, (c0, c1, S, Lr) in enumerate(self.groups)],
+                                          rt=(self.ray_tbl, self.ray_len))
         elif self.ng:
             # [g0, squares in this layer's order, g1]; the residual stream keeps [squares, g0, g1]
             seq = torch.cat([h[:, 64:65], h[:, :64][:, self.perm], h[:, 65:]], 1)
@@ -802,6 +1110,58 @@ class QBinHead(PairHead):
         return torch.log(e) - torch.log1p(-e)
 
 
+class ActScan(nn.Module):
+    """Experimental (opt-in, cfg.act_scan = width D): a correction to the Q head's logit of every listed legal move, from
+    a bidirectional Mamba over the position's move list, so each move is valued next to the others.
+    One token per move: the from- and to-square states, the move kind (0 = a pair move, 1-9 the under-promotion
+    slot) and the readouts' view of it (the Q head's logit, the policy's log-probability over the listed moves;
+    both detached). The moves are read in ascending move index (from square, then to square; under-promotions
+    last). Pads (q_idx -1, after the moves) enter as zeros and are re-zeroed after every sub-layer, so they leave
+    the scan state at zero in both directions. The output layer is zero-initialised: at step 0 the Q logits are
+    the Q head's. mix 0 = the same tokens and MLPs without the scan (the per-move control)."""
+
+    def __init__(self, d, D, n_layer, d_state, mix, use_triton_scan):
+        super().__init__()
+        self.src = nn.Linear(d, D, bias=False)
+        self.dst = nn.Linear(d, D, bias=False)
+        self.kind = nn.Embedding(10, D)
+        self.sc = nn.Linear(3, D)
+        mc = MambaConfig(d_model=D, n_layer=n_layer, d_state=d_state, expand=2, mimo_p=1, bidirectional=True,
+                         use_triton_scan=use_triton_scan, vocab_size=8)
+        self.mix = nn.ModuleList(Mamba3Block(mc) for _ in range(n_layer)) if mix else None
+        self.n1 = nn.ModuleList(RMSNorm(D) for _ in range(n_layer)) if mix else None
+        self.n2 = nn.ModuleList(RMSNorm(D) for _ in range(n_layer))
+        self.mlp = nn.ModuleList(SwiGLU(D, 2.0) for _ in range(n_layer))
+        self.norm = RMSNorm(D)
+        self.out = nn.Linear(D, 1)
+        self.out._zero_init = True
+
+    def forward(self, h, q, pol, q_idx):
+        """h (B,64,d) final square states; q, pol (B,NUM_MOVES) dense Q / policy logits; q_idx (B,L) the legal
+        moves in ascending move index, -1 after them -> q (float32) with the listed moves corrected."""
+        valid = q_idx >= 0
+        idx = q_idx.clamp_min(0)
+        r = torch.arange(idx.shape[0], device=idx.device).unsqueeze(1)
+        under = idx >= 4096
+        u = (idx - 4096).clamp_min(0)              # loader.move_index: 4096 + (file * 3 + dir) * 3 + piece
+        fr = torch.where(under, 48 + u // 9, idx // 64)
+        to = torch.where(under, 55 + u // 9 + (u // 3) % 3, idx % 64)
+        kind = torch.where(under, 1 + u % 9, torch.zeros_like(u))
+        qf = q.detach().float().gather(1, idx)
+        lm = torch.zeros(pol.shape, dtype=torch.bool, device=pol.device).scatter(1, idx, valid)
+        lp = pol.detach().float().masked_fill(~lm, -1e9).log_softmax(-1).gather(1, idx).clamp_min(-30.0)
+        sc = torch.stack([qf.clamp(-20.0, 20.0) / 4, torch.sigmoid(qf), lp / 10], -1)
+        x = self.src(h[r, fr]) + self.dst(h[r, to]) + self.kind(kind) + self.sc(sc)
+        m = valid.unsqueeze(-1).to(x.dtype)
+        x = x * m
+        for i in range(len(self.mlp)):
+            if self.mix is not None:
+                x = (x + self.mix[i](self.n1[i](x))) * m
+            x = (x + self.mlp[i](self.n2[i](x))) * m
+        c = self.out(self.norm(x)).squeeze(-1).float() * valid
+        return q.float().scatter_add(1, idx, c)
+
+
 class MambaGM(nn.Module):
     # inference, opt-in (uci_gm.load with CM_FP32_HEADS=1): the policy / Q / value heads in fp32 outside
     # autocast, so their logits are not rounded to bf16
@@ -814,7 +1174,8 @@ class MambaGM(nn.Module):
         mcfg = MambaConfig(d_model=d, n_layer=cfg.n_layer, d_state=cfg.d_state,
                            expand=cfg.expand, mimo_p=cfg.mimo_p, bidirectional=True,
                            use_triton_scan=cfg.use_triton_scan, vocab_size=8, phase_init=cfg.phase_init,
-                           bc_bias=cfg.bc_bias)
+                           bc_bias=cfg.bc_bias, n_track_state=cfg.n_track, bc_groups=cfg.bc_groups,
+                           rope_pairs=cfg.rope_pairs, mimo_mix=cfg.mimo_mix, rope_bound=cfg.rope_bound)
         self.piece = nn.Embedding(13, d)
         self.square = nn.Parameter(torch.randn(64, d) * 0.02)
         # globals: castling (4), en-passant file one-hot (9), halfmove/100, colour (1)
@@ -825,10 +1186,22 @@ class MambaGM(nn.Module):
         at = attn_layer_set(cfg.attn_layers, cfg.n_layer)     # empty = none
         ss = attn_layer_set(cfg.ssd_layers, cfg.n_layer)      # empty = none
         assert not at & ss, "a layer is attention or SSD, not both"
+        pl = attn_layer_set(cfg.par_layers, cfg.n_layer)      # HP: empty = none
+        assert pl <= at, "par_layers: attention layers only"
+        assert not pl or (cfg.scan_mode != "seq" and not (cfg.excl_scan or cfg.ray_reset or cfg.perm_groups)),\
+            "par_layers: a ray scan mode with plain groups"
+        assert not cfg.los_bias or (at and not cfg.perm_groups), "los_bias: attention layers, no perm_groups"
+        pcfg = (MambaConfig(d_model=d, n_layer=cfg.n_layer, d_state=cfg.d_state, expand=cfg.par_width / d, mimo_p=1,
+                            bidirectional=True, use_triton_scan=cfg.use_triton_scan, vocab_size=8) if pl else None)
         self.layers = nn.ModuleList(GMLayer(cfg, mcfg, orders[i % cfg.n_orders], smolgen=k > 0 and i % k == k - 1,
-                                            groups=scan_groups(cfg.scan_mode, i, cfg.n_orders, mcfg.d_inner),
-                                            attn=i in at, ssd=i in ss)
+                                            groups=scan_groups(cfg.scan_mode, i, cfg.n_orders,
+                                                               cfg.par_width if i in pl else mcfg.d_inner),
+                                            attn=i in at, ssd=i in ss, pcfg=pcfg if i in pl else None)
                                     for i in range(cfg.n_layer))
+        if cfg.los_bias:                                      # HB: template tables (no parameters, not saved)
+            tbl = los_table()
+            self.register_buffer("los_tbl", tbl, persistent=False)
+            self.register_buffer("los_E", los_onehot(tbl), persistent=False)
         self.gen = nn.Linear(256, 64 * 64) if k > 0 else None
         if at:                                                # the smolgen projection all attention layers share
             self.agen = nn.Linear(256, 64 * 64, bias=False)
@@ -857,6 +1230,8 @@ class MambaGM(nn.Module):
             mix = layer.attn if layer.attn is not None else (layer.ssd if layer.ssd is not None else layer.mamba)
             nn.init.normal_(mix.out_proj.weight, std=0.02 / math.sqrt(2 * cfg.n_layer))
             nn.init.normal_(layer.mlp.w3.weight, std=0.02 / math.sqrt(2 * cfg.n_layer))
+            if layer.pmamba is not None:
+                nn.init.normal_(layer.pmamba.out_proj.weight, std=0.02 / math.sqrt(2 * cfg.n_layer))
         # aux heads: built last, from a forked RNG, so the other parameters and the RNG stream are the default's
         aux = set(cfg.aux_heads.split(",")) - {""}
         assert aux <= {"qst", "opp"}, aux
@@ -870,6 +1245,18 @@ class MambaGM(nn.Module):
                 for hd in (self.qst_head, self.opp_head):
                     if hd is not None:
                         hd.apply(self._init)
+        # action scan: built last, from a forked RNG, as the aux heads
+        self.act = None
+        if cfg.act_scan:
+            assert not cfg.q_bins, "act_scan corrects the one-logit Q head"
+            with torch.random.fork_rng(devices=[]):
+                self.act = ActScan(d, cfg.act_scan, cfg.act_layers, cfg.d_state, cfg.act_mix, cfg.use_triton_scan)
+                self.act.apply(self._init)
+                if self.act.mix is not None:
+                    for blk in self.act.mix:
+                        nn.init.normal_(blk.out_proj.weight, std=0.02 / math.sqrt(2 * cfg.act_layers))
+                for mlp in self.act.mlp:
+                    nn.init.normal_(mlp.w3.weight, std=0.02 / math.sqrt(2 * cfg.act_layers))
 
     @staticmethod
     def _init(m):
@@ -900,7 +1287,10 @@ class MambaGM(nn.Module):
         extras=True (training) returns a dict instead: pol, q (dense logits), value, and with
         q_bins "qbins" (B,L,nb) for the moves q_idx (B,L) (q is then filled from their
         expectations, -20 elsewhere: the dense head is not built), with mlh "mlh" (B,ML_BINS).
+        With act_scan q_idx is the legal-move list ActScan reads, and only extras=True runs.
         """
+        if self.act is not None and not extras:
+            raise NotImplementedError("act_scan: the V7 B6 pilot head has no inference path (extras=True only)")
         x = self.piece(pieces) + self.square + self.glob(glob).unsqueeze(1)
         ep = F.one_hot(ep_sq, 65)[:, :64].to(x.dtype).unsqueeze(-1)
         x = x + ep * self.ep_mark
@@ -919,8 +1309,12 @@ class MambaGM(nn.Module):
                     x = torch.utils.checkpoint.checkpoint(layer, x, self.gen, None, perms, use_reentrant=False)
                 else:
                     x = layer(x, self.gen, None, perms)
+        los = los_templates(pieces, self.los_tbl, self.los_E) if self.cfg.los_bias else None    # HB
         for layer in (self.layers if not self.cfg.perm_groups else ()):
-            if self.cfg.grad_checkpoint and self.training:
+            if los is not None:
+                x = (torch.utils.checkpoint.checkpoint(layer, x, self.gen, occ, None, los, use_reentrant=False)
+                     if self.cfg.grad_checkpoint and self.training else layer(x, self.gen, occ, None, los))
+            elif self.cfg.grad_checkpoint and self.training:
                 x = (torch.utils.checkpoint.checkpoint(layer, x, self.gen, use_reentrant=False) if occ is None else
                      torch.utils.checkpoint.checkpoint(layer, x, self.gen, occ, use_reentrant=False))
             else:
@@ -939,6 +1333,9 @@ class MambaGM(nn.Module):
                 out["qbins"] = qb
             else:
                 out["q"] = self.qhead(h)
+                if self.act is not None:
+                    assert q_idx is not None, "act_scan needs the legal-move list (q_idx)"
+                    out["q"] = self.act(h, out["q"], out["pol"], q_idx)
             if self.mlh is not None:
                 out["mlh"] = self.mlh(pooled)
             if self.qst_head is not None:
@@ -958,8 +1355,9 @@ class MambaGM(nn.Module):
 def amp_dtype():
     """The inference autocast dtype: bf16, unless CM_AMP_DTYPE=fp16 (opt-in, for GPUs before Ampere, which have no
     bf16 tensor cores). bf16_linears casts to it too; a bf16 weight is exact in
-    fp16 unless its magnitude is below fp16's range (~6e-8, flushed toward 0)."""
-    return torch.float16 if os.environ.get("CM_AMP_DTYPE") == "fp16" else torch.bfloat16
+    fp16 unless its magnitude is below fp16's range (~6e-8, flushed toward 0). CM_AMP_DTYPE=fp16acc is fp16 too (its
+    caller also turns on cuBLAS fp16 accumulation)."""
+    return torch.float16 if os.environ.get("CM_AMP_DTYPE") in ("fp16", "fp16acc") else torch.bfloat16
 
 
 def bf16_linears(model, keep=("dt_proj",)):

@@ -21,7 +21,8 @@ ROOT = os.path.dirname(GM)
 # the import closure of puct_rs.PuctRS + cassini (triton_scan is imported lazily)
 MODULES = ["gm/puct_rs.py", "gm/mars_gm.py", "gm/mars_tree.py", "gm/mars_wm.py", "gm/world_model.py", "gm/wm_kernels.py",
            "gm/eval_graph.py", "gm/uci_gm.py", "gm/model.py", "gm/loader.py", "gm/targets.py", "gm/data/chessbench_map.py",
-           "engine/mamba.py", "engine/triton_scan.py"]
+           "engine/mamba.py", "engine/triton_scan.py", "gm/cmkern.py"]
+OPTIONAL = ["gm/cmkern.ptx"]      # CM_FUSE 4's kernels (built by `python gm/cmkern.py build` on a CUDA machine)
 DOCS = ["README.txt", "THIRD_PARTY.txt", "selftest.py", "selftest.bat"]
 
 
@@ -32,7 +33,7 @@ def sha(p):
 def build(out, weights="", launcher="", wheels=()):
     os.makedirs(out, exist_ok=True)
     man = {"files": {}}
-    for m in MODULES:
+    for m in MODULES + [m for m in OPTIONAL if os.path.exists(os.path.join(ROOT, m))]:
         d = os.path.join(out, "src", m)
         os.makedirs(os.path.dirname(d), exist_ok=True)
         shutil.copy2(os.path.join(ROOT, m), d)
