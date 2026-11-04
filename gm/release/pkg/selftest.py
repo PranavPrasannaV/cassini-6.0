@@ -45,9 +45,9 @@ def main():
         send(f"setoption name WeightsFile value {a.weights}")
     if a.device:
         send(f"setoption name Device value {a.device}")
-    send("isready"); _, t = until("readyok", 600); print(f"readyok after {t:.1f} s (network loaded, warm-up done)")
+    send("isready"); _, t = until("readyok", 600); print(f"readyok after {t:.1f} s (6.2: at most about 5 s, the load may still be going)")
     send("ucinewgame"); send("position startpos")
-    send(f"go movetime {a.movetime}"); line, t = until("bestmove", a.movetime / 1000 + 60)
+    send(f"go movetime {a.movetime}"); line, t = until("bestmove", a.movetime / 1000 + 600)  # the first go waits for the load
     print(f"startpos, movetime {a.movetime} ms: {line} after {t:.1f} s")
     send("position startpos moves e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6")
     send("go wtime 120000 btime 120000 winc 1000 binc 1000"); line, t = until("bestmove", 60)

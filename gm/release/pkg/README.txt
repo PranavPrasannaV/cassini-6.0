@@ -1,11 +1,11 @@
-Cassini 6.1
+Cassini 6.2
 ==========
 
 A UCI chess engine for NVIDIA GPUs: Monte-Carlo tree search (PUCT) guided by a 188-million-parameter
 neural network, a transformer (15 layers, width 1024, 32 attention heads over the 64 squares). Earlier
 versions of the engine were called ChessMamba and used Mamba state-space layers.
 
-  Version      6.1 (network v6, training step 1,200,000; the same network as 6.0, evaluated faster)
+  Version      6.2 (network v6, training step 1,200,000; the same network as 6.0 and 6.1)
   Author       pranavprasannav
   Licence      GPL-3.0-or-later (COPYING.txt; the complete source code is in src\)
 
@@ -38,7 +38,8 @@ Quick start
 
 "uciok" comes at once. The network loads and warms up at the first "isready". That took about 5 seconds
 on an A100 under Linux. The first start after unzipping can take longer while Windows caches the files,
-so if your GUI has an engine start-up timeout, give it at least 60 seconds.
+so "readyok" comes after at most 5 seconds even if the load is still going. A "go" sent before the load
+ends waits for it, and that wait counts against the move's time.
 
 
 UCI options
@@ -86,6 +87,17 @@ games against the same Stockfish on an A100: +0 =4 -6).
 
 Strength depends on the GPU: the engine searches in proportion to the network evaluations the card
 delivers per second. A slower card searches less and plays weaker; by how much has not been measured.
+
+
+Changes in 6.2
+--------------
+The network, the search settings and the speed are 6.1's. Two changes:
+- Clock: a timed move now stops on time alone, uses the whole increment, and runs to 97% of the time set
+  for the move. In a simulation of an RTX 4080 laptop GPU (run on an A100, with the engine's time scaled to
+  that card's measured speed), this scored about +6.9 Elo against 6.1's clock over 200 games at equal time
+  (95% interval +0.2 to +13.7). It has not yet been timed on a GeForce card itself.
+- Start-up: "readyok" no longer waits for the whole network load (see Installation), so a GUI's start-up
+  timeout should not end the engine during a slow first load.
 
 
 Changes in 6.1

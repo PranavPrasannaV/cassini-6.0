@@ -1,8 +1,9 @@
-"""Cassini 6.1: the UCI entry of the released engine.
+"""Cassini 6.2: the UCI entry of the released engine.
 
-The search is gm/puct_rs.py with --timed --reuse --togo 20 --nncache 300000 (Clock v1, batch 64, cpuct 1.8, leaf q,
+The search is gm/puct_rs.py with --timed --reuse --togo 20 --nncache 300000 (Clock v2, batch 64, cpuct 1.8, leaf q,
 most-visited root move) and the v6 weights (EMA at step 1,200,000). This file adds the release plumbing:
   - uciok at once; the network loads at the first isready (after the GUI's setoption lines), not before uciok;
+    a load longer than EARLY_READY s (6.2) answers readyok early and the first go waits for the load;
   - options WeightsFile, SyzygyPath, Device, MoveOverhead, CUDAGraphs, Compile, UCI_Chess960 (Chess960 / FRC
     castling: gmcore.set_chess960 + mars_tree.CHESS960; off = standard chess), Precision (auto = fp16acc, fp16 with
     fp16 GEMM accumulation, on compute capability >= 8.0 when this torch has the switch, else bf16 there; fp16 before
@@ -35,7 +36,7 @@ SRC = os.path.join(HERE, "src", "gm") if os.path.isdir(os.path.join(HERE, "src",
 sys.path.insert(0, os.path.join(SRC, "data"))
 sys.path.insert(0, SRC)
 
-NAME, VERSION, AUTHOR = "Cassini", "6.1", "pranavprasannav"
+NAME, VERSION, AUTHOR = "Cassini", "6.2", "pranavprasannav"
 WEIGHTS = os.path.join(HERE, "weights", "cassini-v6-1200000.pt")
 # search settings: puct_rs.py main() defaults plus the release flags
 SIMS, BATCH, CPUCT, TOGO, MAX_BUDGET, NNCACHE = 4000, 64, 1.8, 20, 100000, 300000
@@ -43,6 +44,17 @@ SIMS, BATCH, CPUCT, TOGO, MAX_BUDGET, NNCACHE = 4000, 64, 1.8, 20, 100000, 30000
 # unset = 64, the shipped setting
 BATCH = int(os.environ.get("CM_BATCH", BATCH))
 CPUCT = float(os.environ.get("CM_CPUCT", CPUCT))   # CM_CPUCT: the same kind of test hook; unset = 1.8, as shipped
+# CM_CLOCK / CM_TOGO (test hooks): v2 = mars_gm.Clock2, the 6.2 clock (a timed move stops on time only, the full
+# increment, deadline at .97 of the move's time); v1 = 6.1's mars_gm.Clock; TOGO = the moves the clock is spread over.
+# Unset = v2, 20
+CLOCK = os.environ.get("CM_CLOCK", "v2")
+TOGO = int(os.environ.get("CM_TOGO", TOGO))
+# CM_CONTEMPT (test hook, off as shipped): a draw inside the search tree is worth -c to Cassini
+# and +c to the opponent (value units, -1..1); unset = 0, as shipped
+CONTEMPT = float(os.environ.get("CM_CONTEMPT", 0))
+# EARLY_READY (6.2): seconds the first isready waits for the network before answering readyok anyway (the load goes
+# on; the first go waits for it). CM_EARLY_READY=0 = 6.1 (readyok only once loaded)
+EARLY_READY = float(os.environ.get("CM_EARLY_READY", 5))
 
 _out = threading.Lock()
 
@@ -136,6 +148,8 @@ class Engine:
         self.searching = None           # the Deadline of the search in progress
         self.last_cp = None             # the last reported score (a forced move repeats it; ucinewgame clears it)
         self.q = queue.Queue()
+        self.loading = False            # the network is loading (bounded readyok)
+        self.go_at = None               # when the reader got the last go
 
     def uci(self):
         say(f"id name {NAME} {VERSION}", f"id author {AUTHOR}",
@@ -228,7 +242,8 @@ class Engine:
         compile_mode = "default" if (self.opt["Compile"] and device.type == "cuda" and has_triton()) else ""
         graphs = bool(self.opt["CUDAGraphs"]) and device.type == "cuda"
         self.eng = PuctRS(model, device, sims=SIMS, batch=BATCH, cpuct=CPUCT, syzygy=syz_dir, graphs=graphs,
-                          reuse=True, compile=compile_mode, compile_buckets=(BATCH,), leaf="q", nncache=NNCACHE)
+                          reuse=True, compile=compile_mode, compile_buckets=(BATCH,), leaf="q", nncache=NNCACHE,
+                          contempt=CONTEMPT)
         try:
             self.eng.warmup()
         except Exception as e:
@@ -236,9 +251,14 @@ class Engine:
                 raise
             say(f"info string CUDA graph capture failed ({type(e).__name__}: {e}); running without graphs")
             self.eng = PuctRS(model, device, sims=SIMS, batch=BATCH, cpuct=CPUCT, syzygy=syz_dir, graphs=False,
-                              reuse=True, compile="", compile_buckets=(BATCH,), leaf="q", nncache=NNCACHE)
+                              reuse=True, compile="", compile_buckets=(BATCH,), leaf="q", nncache=NNCACHE,
+                              contempt=CONTEMPT)
             self.eng.warmup()
-        self.clock = Clock(SIMS, max_budget=MAX_BUDGET, togo=TOGO)
+        if CLOCK == "v2":
+            from mars_gm import Clock2
+            self.clock = Clock2(SIMS, togo=TOGO)
+        else:
+            self.clock = Clock(SIMS, max_budget=MAX_BUDGET, togo=TOGO)
         self.set960()
         self.board = self.board or chess.Board(chess960=self.c960)
         import model as _M
@@ -250,6 +270,33 @@ class Engine:
         say(f"info string {NAME} {VERSION}: {npar / 1e6:.1f}M parameters on {dev} ({prec}), graphs {graphs}, "
             f"compile {bool(compile_mode)}, fused kernels {kern}, Syzygy {syz_dir or 'none'}, "
             f"ready in {time.time() - t0:.1f} s")
+
+    def start_bounded(self):
+        """start() at the first isready, with readyok after at most EARLY_READY s: a timer answers if the load is
+        still going (exactly one readyok either way; none if start() fails before the timer, as in 6.1)."""
+        lk, said = threading.Lock(), [False]
+
+        def early():
+            with lk:
+                if said[0]:
+                    return
+                said[0] = True
+            say(f"info string the network is still loading after {EARLY_READY:g} s: readyok now, "
+                "the first search starts once it is loaded")
+            say("readyok")
+        t = threading.Timer(EARLY_READY, early)
+        t.daemon = True
+        self.loading = True
+        t.start()
+        try:
+            self.start()
+        finally:
+            t.cancel()
+            self.loading = False
+        with lk:
+            late, said[0] = said[0], True
+        if not late:
+            say("readyok")
 
     @property
     def c960(self):
@@ -296,6 +343,9 @@ class Engine:
         board = self.board or chess.Board(chess960=self.c960)
         f = {words[i]: words[i + 1] for i in range(1, len(words) - 1)}
         t0 = time.time()
+        # a go that waited for the network load: its move's time runs from when it arrived (floored below)
+        t_go, self.go_at = self.go_at, None
+        waited = t0 - t_go if (EARLY_READY > 0 and t_go is not None and t0 - t_go > 0.25) else 0.0
         timed = any(k in f for k in ("wtime", "btime", "movetime"))
         if timed and self.opt["MoveOverhead"]:
             ov = self.opt["MoveOverhead"]
@@ -310,10 +360,12 @@ class Engine:
         elif "nodes" in f:
             budget, dl = max(1, int(f["nodes"])), Deadline(float("inf"))
         else:
-            # mars_gm.uci_loop's timed path: Clock v1 budget, df x the move's time
+            # mars_gm.uci_loop's timed path: the clock's budget, df x the move's time
             budget, tmove = self.clock.budget(words, board)
             if tmove is not None and tmove >= 0.25:
-                dl = Deadline(t0 + self.clock.df * tmove)
+                dl = Deadline(max(t0 - waited + self.clock.df * tmove, t0 + 0.2 * self.clock.df * tmove))
+                if waited:
+                    say(f"info string waited {waited:.1f} s for the network; this move's time counts the wait")
             elif tmove is None:
                 dl = Deadline(float("inf"))
         self.searching = dl
@@ -392,9 +444,11 @@ class Engine:
             w = s.split()
             if w[0] in ("stop", "quit", "ponderhit") and self.searching is not None:
                 self.searching.stop.set()        # ends the search at its next batch
-            if w[0] == "isready" and self.searching is not None:
-                say("readyok")                   # UCI: answer at once, even mid-search
+            if w[0] == "isready" and (self.searching is not None or self.loading):
+                say("readyok")                   # UCI: answer at once, even mid-search or mid-load
                 continue
+            if w[0] == "go":
+                self.go_at = time.time()
             self.q.put(w)
             if w[0] == "quit":
                 return
@@ -409,8 +463,11 @@ class Engine:
                 if c == "uci":
                     self.uci()
                 elif c == "isready":
-                    self.start()
-                    say("readyok")
+                    if self.eng is None and EARLY_READY > 0:
+                        self.start_bounded()
+                    else:
+                        self.start()
+                        say("readyok")
                 elif c == "setoption":
                     self.setoption(w)
                 elif c == "ucinewgame":

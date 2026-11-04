@@ -6,19 +6,32 @@ layers. Some identifiers in the code still carry that name (the `ChessMamba` cla
 `CM_*` environment variables). Version 6.0 was first published as Saturn 6.0 and renamed, since another
 engine already has that name.
 
-Current version: **Cassini 6.1** (network v6, training step 1,200,000). 6.1 runs the same network and
-search as 6.0 and evaluates the network faster: float16 with float16 accumulation on Ampere and newer
-GPUs, and fused GPU kernels (`gm/cmkern.py`) for the network's elementwise steps. On an A100 one
-evaluation call of 64 positions takes 9.5 ms against 15.0 ms in 6.0. In a simulation of an RTX 4080
-laptop GPU (run on an A100, with each engine's time scaled to that card's measured speed), 6.1 scored
-+9 =89 -2 against 6.0 in 100 games at equal time (about +24 Elo, 95% interval +5 to +44).
+Current version: **Cassini 6.2** (network v6, training step 1,200,000). 6.2 runs 6.1's network, search
+settings and speed with a new clock and a bounded start-up handshake. A timed move now stops on time
+alone, uses the whole increment and runs to 97% of the time set for the move; in a simulation of an RTX
+4080 laptop GPU (run on an A100, with the engine's time scaled to that card's measured speed), this
+scored about +6.9 Elo against 6.1's clock over 200 games at equal time (95% interval +0.2 to +13.7).
+`readyok` now comes after at most 5 seconds, even if the network is still loading.
+
+6.1 runs the same network and search as 6.0 and evaluates the network faster: float16 with float16
+accumulation on Ampere and newer GPUs, and fused GPU kernels (`gm/cmkern.py`) for the network's
+elementwise steps. On an A100 one evaluation call of 64 positions takes 9.5 ms against 15.0 ms in 6.0.
+In the same simulation, 6.1 scored +9 =89 -2 against 6.0 in 100 games at equal time (about +24 Elo, 95%
+interval +5 to +44).
 
 ## Strength
 
-Cassini 6.0 (the same network as 6.1) played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) on one NVIDIA H100. Conditions:
-120 s + 1 s per game, 80 openings from an 8-move book, each played with both colours. The result was
-160 games, +0 =146 -14 (45.6%), about 30 Elo below Stockfish (95% interval -46 to -15). These are not
-CCRL conditions, so this is not a rating estimate.
+Cassini 6.1 (the same network as 6.2) played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) at 120 s
++ 1 s per game, from 40 openings of an 8-move book, each played with both colours:
+
+- on one NVIDIA A100: 80 games, +0 =74 -6, about 26 Elo below Stockfish (95% interval -46 to -6);
+- on one NVIDIA H100: 80 games, +0 =69 -11, about 48 Elo below Stockfish (95% interval -75 to -22).
+
+The two intervals overlap, and Stockfish ran on different CPUs in the two sets. Cassini 6.0, using
+torch.compile (not available on Windows), scored +0 =146 -14 over 160 games on one H100 (45.6%, about 30
+Elo below Stockfish, 95% interval -46 to -15). These are not CCRL conditions, so none of this is a rating
+estimate. The network was trained on standard chess only, and it is weak at Chess960 (+0 =2 -8 in 10 test
+games against the same Stockfish at 40 moves in 120 s).
 
 ## How it works
 

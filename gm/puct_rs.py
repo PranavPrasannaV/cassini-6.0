@@ -49,7 +49,7 @@ class PuctRS(MarsTreeRS):
                  graphs=True, leaf="q", reuse=False, smart=0.0, compile="", compile_buckets=(), lcb=0.0,
                  ptemp=1.0, tb_tree=0, nncache=0, ext=0.0, ext_mult=2.0, bt4="", q0="head", fpu=0.33,
                  nodes_total=False, rep=0, keep_special=False, topk=8, cpuct_base=38739.0, cpuct_factor=0.0,
-                 collide=0, bestq=0.0, ext_dis=0.0, ext_share=0.25, ext_drop=0.0):
+                 collide=0, bestq=0.0, ext_dis=0.0, ext_share=0.25, ext_drop=0.0, contempt=0.0):
         # MarsTree.__init__ would build a world-model state pool; set the same fields directly
         self.reuse, self._last, self.smart = bool(reuse), None, float(smart)
         # lcb as in MarsTreeRS._best_root (0 = most visits); backup weights and virtual mean are
@@ -120,6 +120,9 @@ class PuctRS(MarsTreeRS):
         self.cpuct_base, self.cpuct_factor = float(cpuct_base), float(cpuct_factor)
         assert int(collide) in (0, 1), collide
         self.collide, self.bestq = int(collide), float(bestq)
+        # contempt (0 = off): gmcore Tree.set_contempt, a draw terminal in the tree is worth -contempt to the side to
+        # move at the root and +contempt to the other side, instead of 0
+        self.contempt = float(contempt)
         assert not (self.bestq and self.lcb), "--bestq and --lcb are two root picks"
         # ext_dis / ext_drop (both 0 = off): time extensions, asked once at the deadline (or the budget), by
         # ext_mult x the time (or visits) spent so far, capped by ext_cap, which the UCI loop sets from the clock.
@@ -210,6 +213,8 @@ class PuctRS(MarsTreeRS):
             tree.set_cpuct_growth(self.cpuct_base, self.cpuct_factor)
         if self.collide:
             tree.set_collide(self.collide)
+        if self.contempt:                           # fresh: before the first select; reused: the same value, a no-op
+            tree.set_contempt(self.contempt)
 
     def _best_root(self, tree, nv, wv):
         if not self.bestq:
