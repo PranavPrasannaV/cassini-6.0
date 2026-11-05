@@ -29,9 +29,9 @@ Cassini 6.1 (the same network as 6.2) played Stockfish 19 (1 thread, 256 MB hash
 
 The two intervals overlap, and Stockfish ran on different CPUs in the two sets. Cassini 6.0, using
 torch.compile (not available on Windows), scored +0 =146 -14 over 160 games on one H100 (45.6%, about 30
-Elo below Stockfish, 95% interval -46 to -15). These are not CCRL conditions, so none of this is a rating
-estimate. The network was trained on standard chess only, and it is weak at Chess960 (+0 =2 -8 in 10 test
-games against the same Stockfish at 40 moves in 120 s).
+Elo below Stockfish, 95% interval -46 to -15). These are not CCRL conditions. The network was trained on
+standard chess only, and it is weak at Chess960 (+0 =2 -8 in 10 test games against the same Stockfish at
+40 moves in 120 s).
 
 ## How it works
 

@@ -77,8 +77,7 @@ Strength
 Measured on one NVIDIA H100 in the cloud, against Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) at
 120 s + 1 s per game, standard chess, 80 openings from an 8-move book, each played with colours reversed:
 160 games, +0 =146 -14 (45.6%), about 30 Elo below that Stockfish (95% interval -46 to -15). Stockfish
-19 on one CPU is rated about 3790 on CCRL's Blitz list, but these conditions are not CCRL's, so this is
-not a CCRL rating estimate.
+19 on one CPU is rated about 3790 on CCRL's Blitz list, but these conditions are not CCRL's.
 Those games ran the engine with torch.compile, which needs Triton and so is not available on Windows.
 On the same GPU this package evaluates about a third fewer positions per second (3,400 against 5,100
 per second on an A100).
