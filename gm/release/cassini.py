@@ -1,7 +1,8 @@
-"""Cassini 6.2: the UCI entry of the released engine.
+"""Cassini 6.3: the UCI entry of the released engine.
 
 The search is gm/puct_rs.py with --timed --reuse --togo 20 --nncache 300000 (Clock v2, batch 64, cpuct 1.8, leaf q,
-most-visited root move) and the v6 weights (EMA at step 1,200,000). This file adds the release plumbing:
+most-visited root move) and, new in 6.3, --contempt -0.15 --popp 1.5 and (with SyzygyPath set) --tb-tree 5, with
+the v6 weights (EMA at step 1,200,000). This file adds the release plumbing:
   - uciok at once; the network loads at the first isready (after the GUI's setoption lines), not before uciok;
     a load longer than EARLY_READY s (6.2) answers readyok early and the first go waits for the load;
   - options WeightsFile, SyzygyPath, Device, MoveOverhead, CUDAGraphs, Compile, UCI_Chess960 (Chess960 / FRC
@@ -36,7 +37,7 @@ SRC = os.path.join(HERE, "src", "gm") if os.path.isdir(os.path.join(HERE, "src",
 sys.path.insert(0, os.path.join(SRC, "data"))
 sys.path.insert(0, SRC)
 
-NAME, VERSION, AUTHOR = "Cassini", "6.2", "pranavprasannav"
+NAME, VERSION, AUTHOR = "Cassini", "6.3", "pranavprasannav"
 WEIGHTS = os.path.join(HERE, "weights", "cassini-v6-1200000.pt")
 # search settings: puct_rs.py main() defaults plus the release flags
 SIMS, BATCH, CPUCT, TOGO, MAX_BUDGET, NNCACHE = 4000, 64, 1.8, 20, 100000, 300000
@@ -49,9 +50,16 @@ CPUCT = float(os.environ.get("CM_CPUCT", CPUCT))   # CM_CPUCT: the same kind of 
 # Unset = v2, 20
 CLOCK = os.environ.get("CM_CLOCK", "v2")
 TOGO = int(os.environ.get("CM_TOGO", TOGO))
-# CM_CONTEMPT (test hook, off as shipped): a draw inside the search tree is worth -c to Cassini
-# and +c to the opponent (value units, -1..1); unset = 0, as shipped
-CONTEMPT = float(os.environ.get("CM_CONTEMPT", 0))
+# 6.3 search settings (each also a test hook; CM_CONTEMPT=0 CM_POPP=1 CM_TB_TREE=0 = 6.2):
+# CM_CONTEMPT: a draw inside the search tree is worth -c to Cassini and +c to the opponent (value units, -1..1);
+#   unset = -0.15, so a draw counts slightly in Cassini's favour
+# CM_POPP: the opponent's move priors become p^(1/popp), renormalised (> 1 = flatter: more of its replies get
+#   searched); unset = 1.5
+# CM_TB_TREE: with SyzygyPath set, Syzygy WDL probes inside the tree at new nodes with at most this many pieces
+#   (and no castling rights, the 50-move counter just reset); unset = 5; 0 = probes at the root only (6.2)
+CONTEMPT = float(os.environ.get("CM_CONTEMPT", -0.15))
+POPP = float(os.environ.get("CM_POPP", 1.5))
+TB_TREE = int(os.environ.get("CM_TB_TREE", 5))
 # EARLY_READY (6.2): seconds the first isready waits for the network before answering readyok anyway (the load goes
 # on; the first go waits for it). CM_EARLY_READY=0 = 6.1 (readyok only once loaded)
 EARLY_READY = float(os.environ.get("CM_EARLY_READY", 5))
@@ -239,11 +247,22 @@ class Engine:
         t0 = time.time()
         model, npar = load_net(self.opt["WeightsFile"], device)
         from puct_rs import PuctRS
+        # in-tree Syzygy (6.3): only with a tables directory; any failure to open it leaves probes at the root only
+        tbt, tb_note = (TB_TREE if syz_dir else 0), ""
+        if tbt:
+            try:
+                import mars_tree
+                _, mp = mars_tree.gmcore.syzygy_open(syz_dir)
+                tbt = min(tbt, int(mp))
+                tb_note = f" (in the tree up to {tbt} pieces)" if tbt else " (root only: no tables found)"
+            except Exception as e:
+                say(f"info string Syzygy probes in the tree off ({type(e).__name__}: {e}); root probes only")
+                tbt = 0
         compile_mode = "default" if (self.opt["Compile"] and device.type == "cuda" and has_triton()) else ""
         graphs = bool(self.opt["CUDAGraphs"]) and device.type == "cuda"
         self.eng = PuctRS(model, device, sims=SIMS, batch=BATCH, cpuct=CPUCT, syzygy=syz_dir, graphs=graphs,
                           reuse=True, compile=compile_mode, compile_buckets=(BATCH,), leaf="q", nncache=NNCACHE,
-                          contempt=CONTEMPT)
+                          contempt=CONTEMPT, popp=POPP, tb_tree=tbt)
         try:
             self.eng.warmup()
         except Exception as e:
@@ -252,7 +271,7 @@ class Engine:
             say(f"info string CUDA graph capture failed ({type(e).__name__}: {e}); running without graphs")
             self.eng = PuctRS(model, device, sims=SIMS, batch=BATCH, cpuct=CPUCT, syzygy=syz_dir, graphs=False,
                               reuse=True, compile="", compile_buckets=(BATCH,), leaf="q", nncache=NNCACHE,
-                              contempt=CONTEMPT)
+                              contempt=CONTEMPT, popp=POPP, tb_tree=tbt)
             self.eng.warmup()
         if CLOCK == "v2":
             from mars_gm import Clock2
@@ -268,7 +287,7 @@ class Engine:
             ok = bool(_M._cmkern) and any(v == "ok" for v in _M._cmkern.STATUS.values())
             kern = "on" if ok else "off (level 2)"
         say(f"info string {NAME} {VERSION}: {npar / 1e6:.1f}M parameters on {dev} ({prec}), graphs {graphs}, "
-            f"compile {bool(compile_mode)}, fused kernels {kern}, Syzygy {syz_dir or 'none'}, "
+            f"compile {bool(compile_mode)}, fused kernels {kern}, Syzygy {syz_dir or 'none'}{tb_note}, "
             f"ready in {time.time() - t0:.1f} s")
 
     def start_bounded(self):

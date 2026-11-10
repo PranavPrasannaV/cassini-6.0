@@ -120,6 +120,15 @@ pub struct Tree {
     cg_factor: f32,
     collide: u8,
     collisions: u64,
+    // draw contempt (set_contempt; 0 = off): a draw terminal is worth -contempt to the root side
+    // (even depth) and +contempt to the other side (odd depth), instead of 0
+    contempt: f32,
+    // Lc0's first-play value (set_fpu_lc0; < 0 = off): an unvisited move's Q is computed at selection as
+    // the node's live Q minus fpu_lc0 x sqrt(the policy share of its visited moves), not the edge's q0
+    fpu_lc0: f32,
+    // defender-pessimistic selection (set_pess; 0 = off, V10 A2): at the root side's nodes (even depth) a visited
+    // move's Q becomes (1 - pess) q + pess (-m), m = the opponent's best visited reply Q at the child
+    pess: f32,
 }
 
 fn new_node(pos: Chess, parent: u32, depth: u16, since_irrev: u32) -> Node {
@@ -244,17 +253,54 @@ impl Tree {
         }
     }
 
+    /// Lc0's first-play value at node (set_fpu_lc0): the node's live Q for its side to move minus
+    /// fpu_lc0 x sqrt(the priors of its visited moves).
+    fn fpu_q(&self, node: u32) -> f32 {
+        let n = &self.nodes[node as usize];
+        let (mut vp, mut sw, mut sn) = (0f32, 0f32, 0f32);
+        for e in n.edge_start..n.edge_start + n.edge_len {
+            let ed = &self.edges[e as usize];
+            if ed.child != NONE {
+                let c = &self.nodes[ed.child as usize];
+                if c.vcount > 0.0 || c.zcount > 0.0 || c.nsum > 0.0 {
+                    vp += ed.prior;
+                }
+            }
+            sw += ed.w;
+            sn += if self.wtab.is_empty() { ed.n } else { ed.ws };
+        }
+        let q = if n.edge_in != NONE {
+            let ed = &self.edges[n.edge_in as usize];
+            let den = if self.wtab.is_empty() { ed.n } else { ed.ws };
+            if den > 0.0 { -ed.w / den } else { n.value }
+        } else if sn > 0.0 {
+            sw / sn
+        } else {
+            n.value
+        };
+        q - self.fpu_lc0 * vp.sqrt()
+    }
+
     fn best_edge(&self, node: u32, cpuct: f32) -> u32 {
         let n = &self.nodes[node as usize];
         let sq = n.nsum.max(1.0).sqrt();
         // Lc0's cpuct growth with the node's visits (factor 0: the constant, bit for bit)
         let c = if self.cg_factor > 0.0 { cpuct + self.cg_factor * ((n.nsum + self.cg_base) / self.cg_base).ln() } else { cpuct };
+        // Lc0's first-play value, once per node (off: the edges' q0, bit for bit)
+        let fq = if self.fpu_lc0 >= 0.0 { Some(self.fpu_q(node)) } else { None };
         let mut best = n.edge_start;
         let mut best_s = f32::NEG_INFINITY;
+        // set_pess (off: the edges' Q, bit for bit)
+        let pz = self.pess > 0.0 && n.depth % 2 == 0;
         for e in n.edge_start..n.edge_start + n.edge_len {
             let ed = &self.edges[e as usize];
             let den = if self.wtab.is_empty() { ed.n } else { ed.ws };
-            let q = if den > 0.0 { ed.w / den } else { ed.q0 };
+            let mut q = if den > 0.0 { ed.w / den } else { fq.unwrap_or(ed.q0) };
+            if pz && den > 0.0 {
+                if let Some(m) = self.best_reply(ed.child) {
+                    q = (1.0 - self.pess) * q + self.pess * (-m);
+                }
+            }
             let s = q + c * ed.prior * sq / (1.0 + ed.n);
             if s > best_s {
                 best_s = s;
@@ -262,6 +308,30 @@ impl Tree {
             }
         }
         best
+    }
+
+    /// set_pess: the opponent's best mean Q among a child's visited replies (None: no child, terminal, unexpanded
+    /// or no reply visited).
+    fn best_reply(&self, c: u32) -> Option<f32> {
+        if c == NONE {
+            return None;
+        }
+        let cn = &self.nodes[c as usize];
+        if !cn.expanded || cn.terminal != T_NONE {
+            return None;
+        }
+        let mut m = f32::NEG_INFINITY;
+        for e in cn.edge_start..cn.edge_start + cn.edge_len {
+            let ed = &self.edges[e as usize];
+            let den = if self.wtab.is_empty() { ed.n } else { ed.ws };
+            if ed.n >= 1.0 && den > 0.0 {
+                let q = ed.w / den;
+                if q > m {
+                    m = q;
+                }
+            }
+        }
+        if m > f32::NEG_INFINITY { Some(m) } else { None }
     }
 
     /// Backup weight of a node's value: 1 without set_weights; else wtab[0] for anchors and
@@ -292,7 +362,8 @@ impl Tree {
         root.anchor = true;
         Ok(Tree { nodes: vec![root], edges: Vec::new(), root_hist, batch: Vec::new(), deferred: Vec::new(), vloss: 1.0,
                   ground: Vec::new(), wtab: Vec::new(), vmean: false, tb_pieces: 0, tb_hits: 0,
-                  rep_rule: 0, rep_undrawn: 0, cg_base: 1.0, cg_factor: 0.0, collide: 0, collisions: 0 })
+                  rep_rule: 0, rep_undrawn: 0, cg_base: 1.0, cg_factor: 0.0, collide: 0, collisions: 0,
+                  contempt: 0.0, fpu_lc0: -1.0, pess: 0.0 })
     }
 
     /// Probe the tables syzygy_open opened at every new node with at most max_pieces pieces
@@ -331,6 +402,20 @@ impl Tree {
         (self.nodes.iter().filter(|n| n.rep && n.terminal == T_DRAW).count() as u64, self.rep_undrawn)
     }
 
+    /// Draw contempt c in value units (-1..1 scale): a draw terminal (stalemate, repetition, the 50-move
+    /// rule, dead position, a tablebase draw) is worth -c to the root side and +c to the other side.
+    /// 0 = off (the default). Set it before the first select; a reused tree keeps it. -> c
+    fn set_contempt(&mut self, c: f32) -> PyResult<f32> {
+        if !(c.is_finite() && c.abs() <= 0.5) {
+            return Err(PyValueError::new_err("set_contempt: finite, |c| <= 0.5"));
+        }
+        if c != self.contempt && self.nodes.len() > 1 {
+            return Err(PyValueError::new_err("set_contempt: before the first select only"));
+        }
+        self.contempt = c;
+        Ok(c)
+    }
+
     /// Lc0's cpuct growth, cpuct + factor x ln((N + base) / base) with N the node's visits (Lc0:
     /// base 38739, factor 3.894); factor 0 = off, constant cpuct. Any time (a reused tree keeps
     /// it). -> (base, factor)
@@ -356,6 +441,40 @@ impl Tree {
         }
         self.collide = mode;
         Ok(mode)
+    }
+
+    /// Lc0's FPU reduction (FpuStrategy "reduction", also at the root): an unvisited move's Q = the node's
+    /// live Q for its side to move - value x sqrt(sum of the priors of its visited moves), computed at each
+    /// selection, instead of the edge's q0. A move counts as visited once a backup reached it. The node's live
+    /// Q is -(its parent edge's mean); the root's is the mean over its edges (its own value with no visits
+    /// yet). Lc0: 0.33. Meant with set_vmean (Lc0's in-flight visits leave Q alone): under virtual loss the live
+    /// Q also carries the in-flight losses on the path. < 0 = off (the default). Between batches only (a reused
+    /// tree keeps it). -> the value
+    fn set_fpu_lc0(&mut self, value: f32) -> PyResult<f32> {
+        if !value.is_finite() {
+            return Err(PyValueError::new_err("set_fpu_lc0: finite"));
+        }
+        if !self.batch.is_empty() {
+            return Err(PyValueError::new_err("set_fpu_lc0 between batches only"));
+        }
+        self.fpu_lc0 = if value >= 0.0 { value } else { -1.0 };
+        Ok(self.fpu_lc0)
+    }
+
+    /// Defender-pessimistic selection (V10 A2): at the nodes where the root's side is to move (even depth below the
+    /// current root), a visited move's Q in the selection formula becomes (1 - pess) q + pess (-m), m = the
+    /// highest mean Q, for the opponent, among the child's visited replies (none visited, or the child terminal or
+    /// unexpanded: q as is). The statistics are unchanged; only selection reads it. 0 = off (the default);
+    /// 0 <= pess <= 1; between batches only (a reused tree keeps it). -> the value
+    fn set_pess(&mut self, value: f32) -> PyResult<f32> {
+        if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
+            return Err(PyValueError::new_err("set_pess: 0 <= value <= 1"));
+        }
+        if !self.batch.is_empty() {
+            return Err(PyValueError::new_err("set_pess between batches only"));
+        }
+        self.pess = value;
+        Ok(value)
     }
 
     /// Selections withdrawn as collisions so far (reroot keeps the count).
@@ -408,11 +527,13 @@ impl Tree {
             let mut path = Vec::new();
             loop {
                 let e = self.best_edge(node, cpuct);
+                // vmean on a still unvisited move carries its first-play value (Lc0's, when set)
+                let fq = if self.vmean && self.fpu_lc0 >= 0.0 { self.fpu_q(node) } else { 0.0 };
                 let qv = {
                     let ed = &mut self.edges[e as usize];
                     let qv = if self.vmean {
                         let den = if self.wtab.is_empty() { ed.n } else { ed.ws };
-                        if den > 0.0 { ed.w / den } else { ed.q0 }
+                        if den > 0.0 { ed.w / den } else if self.fpu_lc0 >= 0.0 { fq } else { ed.q0 }
                     } else {
                         -1.0
                     };
@@ -779,6 +900,11 @@ impl Tree {
         if !self.batch.is_empty() || !self.deferred.is_empty() {
             return Err(PyValueError::new_err("reroot between batches only, nothing deferred"));
         }
+        // with contempt the kept statistics favour the old root's side: an odd number of moves
+        // would hand them to the other side, so build a fresh tree instead
+        if self.contempt != 0.0 && codes.len() % 2 == 1 {
+            return Ok(None);
+        }
         let mut r = 0u32;
         for &c in &codes {
             let n = &self.nodes[r as usize];
@@ -1086,7 +1212,7 @@ impl Tree {
         for s in sels {
             let leaf = &self.nodes[s.leaf as usize];
             let mut v = match s.kind {
-                2 => term_value(leaf.terminal),
+                2 => self.tv(leaf),
                 _ => if leaf.expanded { leaf.value } else { 0.0 },
             };
             if s.kind == 2 || leaf.expanded {
@@ -1135,6 +1261,15 @@ impl Tree {
         }
     }
 
+    /// A terminal node's exact value for its side to move, with draw contempt (set_contempt).
+    fn tv(&self, nd: &Node) -> f32 {
+        if self.contempt != 0.0 && (nd.terminal == T_DRAW || nd.terminal == T_TBDRAW) {
+            if nd.depth % 2 == 0 { -self.contempt } else { self.contempt }
+        } else {
+            term_value(nd.terminal)
+        }
+    }
+
     /// Post-order sums: s[id] = total value (side to move at id) of all backups through id,
     /// n[id] = their number, ws[id] = their total weight (= n[id] without set_weights).
     fn sums(&self, bias: &[f32]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
@@ -1146,7 +1281,7 @@ impl Tree {
         for id in (0..m).rev() {
             let nd = &self.nodes[id];
             let v = if nd.terminal != T_NONE {
-                term_value(nd.terminal) as f64
+                self.tv(nd) as f64
             } else if nd.anchor || bias.is_empty() {
                 nd.value as f64
             } else {

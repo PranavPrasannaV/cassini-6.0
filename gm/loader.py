@@ -478,10 +478,12 @@ class Bt4Loader(GroupedLoader):
              "mix" mix * BT4 + (1 - mix) * Stockfish on the top-K moves, Stockfish alone elsewhere
       v_src  "sf" the best move's Stockfish win probability (default); "bt4" BT4's expected score
              (1 + q) / 2 for the side to move; "mix" their mix-weighted mean
-    Both teachers score the mover's expected result in [0, 1], so the mix is in one unit."""
+    Both teachers score the mover's expected result in [0, 1], so the mix is in one unit.
+      wdl_src "none" (default) or "bt4": BT4's win / draw / loss probabilities for the side to
+             move as b["wdlt"] (B, 3), with b["wdlmask"] (rows whose three sum to more than 0.5)."""
 
     def __init__(self, prefix, src, batch_size, device, q_src="sf", v_src="sf", mix=0.5, ml_src="none", subset=0,
-                 first=0, **kw):
+                 first=0, wdl_src="none", **kw):
         meta = json.load(open(prefix + ".meta.json"))
         s, n = int(meta["start"]), int(meta["n"])
         if q_src not in ("sf", "bt4", "mix") or v_src not in ("sf", "bt4", "mix"):
@@ -497,6 +499,11 @@ class Bt4Loader(GroupedLoader):
             raise ValueError(f"Bt4Loader: ml_src must be none or bt4, got {ml_src}")
         if ml_src == "bt4" and "bt4" not in keys:
             raise ValueError(f"{prefix}: ml_src=bt4 needs the per-position bt4 array; it has {keys}")
+        if wdl_src not in ("none", "bt4"):
+            raise ValueError(f"Bt4Loader: wdl_src must be none or bt4, got {wdl_src}")
+        if wdl_src == "bt4" and "bt4" not in keys:
+            raise ValueError(f"{prefix}: wdl_src=bt4 needs the per-position bt4 array; it has {keys}")
+        self.wdl_src = wdl_src
         self.q_src, self.v_src, self.mix = q_src, v_src, float(mix)
         self.ml_src = ml_src       # "bt4": BT4's moves-left output (plies) as the mlt target
         boards, offsets, moves, win = load_packed(src)
@@ -513,7 +520,7 @@ class Bt4Loader(GroupedLoader):
             self.bqm = np.load(prefix + ".qmask.npy", mmap_mode="r")
             if len(self.bwin) != hi - lo or len(self.bqm) != hi - lo:
                 raise ValueError(f"{prefix}: win/qmask sizes do not match {src} [{s},{s + n})")
-        if v_src != "sf" or ml_src == "bt4":
+        if v_src != "sf" or ml_src == "bt4" or wdl_src == "bt4":
             self.bt4 = np.load(prefix + ".bt4.npy", mmap_mode="r")
             if len(self.bt4) != n:
                 raise ValueError(f"{prefix}: bt4 has {len(self.bt4)} rows, expected {n}")
@@ -566,6 +573,8 @@ class Bt4Loader(GroupedLoader):
                     item.append(torch.from_numpy(np.ascontiguousarray(self.bt4["q"][idx]).astype(np.float32)))
                 if self.ml_src == "bt4":
                     item.append(torch.from_numpy(np.ascontiguousarray(self.bt4["m"][idx]).astype(np.float32)))
+                if self.wdl_src == "bt4":                    # last in, first out (__next__)
+                    item.append(torch.from_numpy(np.ascontiguousarray(self.bt4["wdl"][idx]).astype(np.float32)))
                 if torch.cuda.is_available():
                     item[4:] = [t.pin_memory() for t in item[4:]]
                 self.q.put(tuple(item))
@@ -595,6 +604,10 @@ class Bt4Loader(GroupedLoader):
                 b["win"], b["qmask"] = qw.masked_fill(~qm, 0.0), qm
             else:
                 b["win"] = torch.where(qm, self.mix * qw + (1.0 - self.mix) * b["win"], b["win"])
+        if self.wdl_src == "bt4":
+            w = extra.pop().clamp_min(0.0)
+            b["wdlmask"] = w.sum(-1) > 0.5
+            b["wdlt"] = w / w.sum(-1, keepdim=True).clamp_min(1e-6)
         if self.ml_src == "bt4":
             ml = extra.pop()
             b["mlt"], b["mlmask"] = ml.clamp_min(0.0), torch.isfinite(ml)

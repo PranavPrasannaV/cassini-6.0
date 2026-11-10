@@ -16,7 +16,7 @@ root positions with <= 5 men use Syzygy (WDL then DTZ) when a path is given.
 
     python mars_gm.py --ckpt CKPT [--sims 256 --depth 8 --syzygy /mnt/syzygy]   # UCI engine
 """
-import argparse, math, os, sys, time
+import argparse, math, os, statistics, sys, time
 
 import chess
 import chess.syzygy
@@ -336,6 +336,12 @@ def uci_loop(eng, a, name):
                        boost=a.clock_boost, b0=a.clock_b0, b1=a.clock_b1, margin=a.clock_margin)
     board = chess.Board()
     warmed = False
+    # opponent think time (opt-in --opp-think T, 0 = off): the opponent's time on its last move, read from
+    # the clocks in each go (its clock then + its increment - its clock now). When it is >= T x the median of its
+    # previous (up to 10) moves, this move gets (1 + --opp-mult) x its time, never more than a fifth of our clock: a
+    # long think by the opponent is evidence from outside our net that the position is critical
+    opp_t = getattr(a, "opp_think", 0.0)
+    opp = {"left": None, "ply": None, "times": []}
     for line in sys.stdin:
         cmd = line.strip().split()
         if not cmd:
@@ -351,8 +357,11 @@ def uci_loop(eng, a, name):
             print("readyok", flush=True)
         elif cmd[0] == "ucinewgame":
             board = chess.Board()
+            opp = {"left": None, "ply": None, "times": []}
             if hasattr(eng, "_last"):
                 eng._last = None                  # MARS-T tree reuse never spans games
+            if hasattr(eng, "_def_last"):
+                eng._def_last = None              # PuctRS defence mode: a new game starts out of defence
         elif cmd[0] == "position":
             if cmd[1] == "startpos":
                 board = chess.Board(); rest = cmd[2:]
@@ -365,14 +374,34 @@ def uci_loop(eng, a, name):
         elif cmd[0] == "go":
             t0 = time.time()
             budget, tmove = clock.budget(cmd, board) if a.timed else (a.sims, None)
+            if opp_t and a.timed and tmove is not None:
+                f = {cmd[i]: cmd[i + 1] for i in range(1, len(cmd) - 1) if cmd[i] in ("wtime", "btime", "winc", "binc")}
+                o = "b" if board.turn == chess.WHITE else "w"
+                if o + "time" in f:
+                    left = int(f[o + "time"]) / 1000.0
+                    if opp["ply"] is not None and opp["ply"] == board.ply() - 2:
+                        opp["times"].append(max(0.0, opp["left"] + int(f.get(o + "inc", 0)) / 1000.0 - left))
+                    else:                           # the first go, or not the next move of the same game
+                        opp["times"] = []
+                    opp["left"], opp["ply"] = left, board.ply()
+                    ts = opp["times"]
+                    if (tmove >= 0.25 and len(ts) >= 4
+                            and ts[-1] >= opp_t * max(statistics.median(ts[-11:-1]), 1e-3)):
+                        t2 = min((1.0 + a.opp_mult) * tmove, 0.2 * getattr(clock, "left", tmove))
+                        if t2 > tmove:              # clock v2's budget is unlimited (10 ** 9): only its time grows
+                            budget, tmove = (int(budget * t2 / tmove) if budget < 10 ** 9 else budget), t2
             if a.timed and tmove is not None and tmove < 0.25:
                 best, info = eng.quick(board)       # root grounding alone would overrun
             else:
-                if ((getattr(a, "ext", 0.0) or getattr(a, "ext_dis", 0.0) or getattr(a, "ext_drop", 0.0))
-                        and a.timed and tmove):
-                    # an extended search ends by (1 + ext_mult) x this move's time, and never past a
-                    # fifth of what is left on the clock
-                    eng.ext_cap = t0 + min((1.0 + eng.ext_mult) * 0.9 * tmove, 0.2 * getattr(clock, "left", tmove))
+                ext_on = bool(getattr(a, "ext", 0.0) or getattr(a, "ext_dis", 0.0) or getattr(a, "ext_drop", 0.0)
+                              or getattr(a, "ext_worse", 0.0))
+                def_m = getattr(eng, "def_mult", 0.0) if getattr(a, "defend", 0.0) else 0.0
+                sh_m = getattr(eng, "shell_mult", 0.0) if getattr(a, "shell", 0.0) else 0.0   # the reply shell
+                if (ext_on or def_m or sh_m) and a.timed and tmove:
+                    # an extended search ends by (1 + ext_mult) x this move's time (defence: def_mult; shell:
+                    # shell_mult), and never past a fifth of what is left on the clock
+                    m = max(eng.ext_mult if ext_on else 0.0, def_m, sh_m)
+                    eng.ext_cap = t0 + min((1.0 + m) * 0.9 * tmove, 0.2 * getattr(clock, "left", tmove))
                 best, info = eng.search(board, sims=budget,
                                         deadline=(t0 + clock.df * tmove) if (a.timed and tmove) else None)
             if a.timed:

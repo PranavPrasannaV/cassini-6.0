@@ -1,11 +1,11 @@
-Cassini 6.2
+Cassini 6.3
 ==========
 
 A UCI chess engine for NVIDIA GPUs: Monte-Carlo tree search (PUCT) guided by a 188-million-parameter
 neural network, a transformer (15 layers, width 1024, 32 attention heads over the 64 squares). Earlier
 versions of the engine were called ChessMamba and used Mamba state-space layers.
 
-  Version      6.2 (network v6, training step 1,200,000; the same network as 6.0 and 6.1)
+  Version      6.3 (network v6, training step 1,200,000; the same network as 6.0 to 6.2)
   Author       pranavprasannav
   Licence      GPL-3.0-or-later (COPYING.txt; the complete source code is in src\)
 
@@ -47,6 +47,8 @@ UCI options
   WeightsFile    The network file. Default: weights\cassini-v6-1200000.pt
   SyzygyPath     A Syzygy tablebase directory, or a ;-separated list (the first existing directory is
                  used). With 5 pieces or fewer on the board, the root move comes from the tables.
+                 New in 6.3: positions inside the search with 5 pieces or fewer are also scored
+                 from the tables (see Changes in 6.3).
   Device         auto (default: the first CUDA GPU, else the CPU), cuda, cuda:1, ..., cpu
   MoveOverhead   Milliseconds subtracted from the clock on every move, for GUI or network lag. Default 0;
                  the engine already keeps 0.15 s in reserve on every move.
@@ -74,18 +76,47 @@ win, -20000 for a loss, 0 for a draw).
 
 Strength
 --------
-Measured on one NVIDIA H100 in the cloud, against Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) at
-120 s + 1 s per game, standard chess, 80 openings from an 8-move book, each played with colours reversed:
-160 games, +0 =146 -14 (45.6%), about 30 Elo below that Stockfish (95% interval -46 to -15). Stockfish
-19 on one CPU is rated about 3790 on CCRL's Blitz list, but these conditions are not CCRL's.
-Those games ran the engine with torch.compile, which needs Triton and so is not available on Windows.
-On the same GPU this package evaluates about a third fewer positions per second (3,400 against 5,100
-per second on an A100).
+Measured with this release's own code and network on one NVIDIA H100 in the cloud (the Linux build of
+the same files, which like this package runs without torch.compile), against Stockfish 19 (1 thread,
+256 MB hash, 5-man Syzygy; about 1.49 million nodes per second in its bench on that machine) at
+120 s + 1 s per game, standard chess, 80 openings from an 8-move book, each played with colours
+reversed: 160 games, +0 =148 -12 (46.3%), about 26 Elo below that Stockfish (95% interval
+-40 to -12). The engine evaluated about 7,000 to 8,100 positions per second there. The research build of
+the same engine (Linux, with torch.compile, about 10% more positions per second) scored +0 =152 -8 on
+the same 160 games, about 17 Elo below Stockfish (95% interval -29 to -6). The two results are not
+significantly different; the figure above is the one measured with this release's own code.
+
+Rating estimate: Stockfish 19 on one CPU is rated 3792 on CCRL's Blitz list (November 2026). Adding the
+result above puts Cassini 6.3 at about 3766 on that scale (95% interval 3752 to 3780). This rests on games
+against one opponent under conditions that are not CCRL's (other hardware, time control and openings),
+so it is an estimate, not a CCRL rating.
+
 Chess960 works, but the engine is weaker at it: the network was trained on standard chess only (10 test
 games against the same Stockfish on an A100: +0 =4 -6).
 
 Strength depends on the GPU: the engine searches in proportion to the network evaluations the card
 delivers per second. A slower card searches less and plays weaker; by how much has not been measured.
+
+
+Changes in 6.3
+--------------
+The network, the speed and the clock are 6.2's. The search changes in three ways, all on by default:
+- Draw value: a draw the search finds (repetition, stalemate, the 50-move rule, or a tablebase draw) is
+  worth +0.15 to the engine on the -1 to +1 value scale instead of 0, so it steers into draws. This was
+  tuned against Stockfish 19, which is stronger than the engine; against weaker opponents it may give
+  away wins.
+- Syzygy in the search: with a SyzygyPath, positions in the tree with 5 pieces or fewer and no castling
+  rights are scored from the tables' win/draw/loss instead of by the network, right after a capture or
+  pawn move, where the tables' verdict is exact. A win or loss that the 50-move rule turns into a draw
+  counts as a draw.
+- The opponent's moves: at the opponent's turns in the tree the network's move probabilities are
+  flattened (each raised to the power 1/1.5, then rescaled to sum to 1), so the search looks at more of
+  the opponent's replies.
+In paired games against Stockfish 19 at 120 s + 1 s (the same openings and colours for both versions),
+the three together scored about +14 Elo over 6.2's search on an A100 over 400 games (95% interval +2 to
++26) and +13 on an H100 over 160 games (95% interval -3 to +29). Those games ran the research build
+(Linux, with torch.compile). To play with 6.2's search, set the environment variables CM_CONTEMPT=0,
+CM_POPP=1 and CM_TB_TREE=0 before starting the engine.
 
 
 Changes in 6.2
@@ -95,7 +126,7 @@ The network, the search settings and the speed are 6.1's. Two changes:
   for the move. In a simulation of an RTX 4080 laptop GPU (run on an A100, with the engine's time scaled to
   that card's measured speed), this scored about +6.9 Elo against 6.1's clock over 200 games at equal time
   (95% interval +0.2 to +13.7). It has not yet been timed on a GeForce card itself.
-- Start-up: "readyok" no longer waits for the whole network load (see Installation), so a GUI's start-up
+- Start-up: "readyok" no longer waits for the whole network load (see Quick start), so a GUI's start-up
   timeout should not end the engine during a slow first load.
 
 
@@ -125,7 +156,8 @@ How it was made
   the style of Lc0's "smolgen"). No Stockfish evaluations were used as training targets. Stockfish was used
   only as an opponent, to measure the engine.
 - Search: the author's own PUCT implementation (a Rust search tree with batched GPU evaluation, tree reuse
-  between moves, an evaluation cache, Syzygy at the root, a time manager tuned on games).
+  between moves, an evaluation cache, Syzygy at the root and in the tree, a draw value, flattened
+  opponent priors, a time manager tuned on games).
 - Data credits and licences:
     * Contains information from the Leela Chess Zero training data
       (https://storage.lczero.org/files/training_data/), made available under the Open Database

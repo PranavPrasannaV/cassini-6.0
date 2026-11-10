@@ -1234,15 +1234,20 @@ class MambaGM(nn.Module):
                 nn.init.normal_(layer.pmamba.out_proj.weight, std=0.02 / math.sqrt(2 * cfg.n_layer))
         # aux heads: built last, from a forked RNG, so the other parameters and the RNG stream are the default's
         aux = set(cfg.aux_heads.split(",")) - {""}
-        assert aux <= {"qst", "opp"}, aux
-        self.qst_head = self.opp_head = None
+        assert aux <= {"qst", "opp", "wdl"}, aux
+        self.qst_head = self.opp_head = self.wdl_head = None
+        # emit_draw (off): the plain forward also returns the wdl head's logits (B, 3), for the
+        # engine's draw-aware utility. Off, the plain forward returns (pol, q, value) as always
+        self.emit_draw = False
         if aux:
             with torch.random.fork_rng(devices=[]):
                 if "qst" in aux:
                     self.qst_head = nn.Sequential(nn.Linear(2 * d, d), nn.SiLU(), nn.Linear(d, VALUE_BINS))
                 if "opp" in aux:
                     self.opp_head = PairHead(d, cfg.d_head)
-                for hd in (self.qst_head, self.opp_head):
+                if "wdl" in aux:            # BT4's win / draw / loss (side to move), on the pooled trunk
+                    self.wdl_head = nn.Sequential(nn.Linear(2 * d, d), nn.SiLU(), nn.Linear(d, 3))
+                for hd in (self.qst_head, self.opp_head, self.wdl_head):
                     if hd is not None:
                         hd.apply(self._init)
         # action scan: built last, from a forked RNG, as the aux heads
@@ -1342,9 +1347,17 @@ class MambaGM(nn.Module):
                 out["qst"] = self.qst_head(pooled)
             if self.opp_head is not None:
                 out["opp"] = self.opp_head(h)
+            if self.wdl_head is not None:
+                out["wdl"] = self.wdl_head(pooled)
             return out
         if return_hidden:
             return self.policy(h), self.qhead(h), self.value(pooled), h, pooled
+        if self.emit_draw and self.wdl_head is not None:     # opt-in: + the wdl logits
+            if self.fp32_heads:
+                with torch.autocast(h.device.type, enabled=False):
+                    hf, pf = h.float(), pooled.float()
+                    return self.policy(hf), self.qhead(hf), self.value(pf), self.wdl_head(pf)
+            return self.policy(h), self.qhead(h), self.value(pooled), self.wdl_head(pooled)
         if self.fp32_heads:
             with torch.autocast(h.device.type, enabled=False):
                 hf, pf = h.float(), pooled.float()
@@ -1369,7 +1382,7 @@ def bf16_linears(model, keep=("dt_proj",)):
     n = 0
     dt = amp_dtype()                    # bf16 unless CM_AMP_DTYPE=fp16
     # a model with fp32_heads keeps its head Linears fp32: they run outside autocast
-    heads = ("policy.", "qhead.", "value.", "mlh.") if getattr(model, "fp32_heads", False) else ()
+    heads = ("policy.", "qhead.", "value.", "mlh.", "wdl_head.") if getattr(model, "fp32_heads", False) else ()
     for name, mod in model.named_modules():
         if isinstance(mod, nn.Linear) and name.rsplit(".", 1)[-1] not in keep and not name.startswith(heads):
             mod.weight.data = mod.weight.data.to(dt)

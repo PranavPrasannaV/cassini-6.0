@@ -9,6 +9,13 @@ view) and the leaf value (mars_tree.leaf_value). The numbers are those of MarsTr
 checks graphed against eager on the GPU, and selftest() checks the code on the CPU.
 
 Rows past the batch repeat the first position (reads only: the evaluator has no state to touch).
+
+launch / collect: run() split in two, so a batch can be on the GPU while the CPU selects the next
+one. GraphedEvaluator keeps a pool of EvalSteps per bucket for them (separate from the steps run() uses); the numbers
+are run()'s.
+
+draw (off): also P(draw) per position, the softmax of the model's wdl aux head (side to move), as a
+fourth output; needs a model built with aux_heads "wdl". Off, the outputs and the arithmetic are as before.
 """
 import os, sys
 
@@ -27,8 +34,12 @@ class EvalStep:
     L = 256                     # >= the most legal moves of any chess position (218)
     K = 36                      # key 35, number of legal moves
 
-    def __init__(self, model, device, B, graph, leaf="q", ptemp=1.0, topk=0, q0k=None):
+    def __init__(self, model, device, B, graph, leaf="q", ptemp=1.0, topk=0, q0k=None, draw=False):
         self.model, self.device, self.B, self.leaf = model, device, B, leaf
+        self.draw = bool(draw)
+        if self.draw:
+            core = getattr(model, "_orig_mod", model)
+            assert getattr(core, "wdl_head", None) is not None, "draw=True needs a model with aux_heads wdl"
         # topk / q0k (0 / None = off): the policy's top-k legal moves (all of them below k). leaf "qk": the leaf
         # value is 2 max Q over them - 1 (the Q head is trained on BT4's top-8 only); q0k = F: the other moves
         # report Q = leaf value - F, their first-play value in the tree
@@ -40,7 +51,7 @@ class EvalStep:
         self.amp = device.type == "cuda"
         pin = device.type == "cuda"
         self.h_in = torch.zeros(B, self.K + self.L, dtype=torch.long, pin_memory=pin)
-        self.h_out = torch.zeros(B, 2 * self.L + 1, pin_memory=pin)
+        self.h_out = torch.zeros(B, 2 * self.L + 1 + self.draw, pin_memory=pin)
         self.d_in = self.h_in.to(device) if pin else self.h_in
         self.arange = torch.arange(self.L, device=device)
         self.graph = None
@@ -61,7 +72,15 @@ class EvalStep:
         pieces, glob, ep = decode_board_graph(x[:, :35])
         cnt = x[:, 35]
         with torch.autocast(self.device.type, dtype=amp_dtype(), enabled=self.amp):
-            pol, q, vl = self.model(pieces, glob, ep)
+            if self.draw:
+                core = getattr(self.model, "_orig_mod", self.model)
+                core.emit_draw = True               # the plain forward's 4th output: the wdl logits
+                try:
+                    pol, q, vl, wl = self.model(pieces, glob, ep)
+                finally:
+                    core.emit_draw = False
+            else:
+                pol, q, vl = self.model(pieces, glob, ep)
         mask = self.arange.unsqueeze(0) < cnt.unsqueeze(1)
         codes = x[:, self.K:]
         idx = move_index(codes, glob[:, 14].bool().unsqueeze(1).expand_as(codes))
@@ -78,13 +97,16 @@ class EvalStep:
                   else leaf_value(self.leaf, qv.max(1).values, vl))
             if self.q0k is not None:
                 qv = torch.where(top | ~mask, qv, (lv - self.q0k).unsqueeze(1))
-            return torch.cat([pr, qv, lv.unsqueeze(1)], 1)
-        return torch.cat([pr, qv, leaf_value(self.leaf, qv.max(1).values, vl).unsqueeze(1)], 1)
+        else:
+            lv = leaf_value(self.leaf, qv.max(1).values, vl)
+        if self.draw:
+            return torch.cat([pr, qv, lv.unsqueeze(1), torch.softmax(wl.float(), 1)[:, 1:2]], 1)
+        return torch.cat([pr, qv, lv.unsqueeze(1)], 1)
 
     @torch.no_grad()
     def run(self, keys, counts, codes):
         """n positions (keys (n,35) uint8, counts (n,), codes flat in position order) ->
-        (priors, Q flat in position/legal order, values), numpy float32."""
+        (priors, Q flat in position/legal order, values), numpy float32; with draw, + P(draw) per position."""
         n, L, K = len(counts), self.L, self.K
         h = self.h_in.numpy()
         h[:n, :35] = keys; h[:n, 35] = counts
@@ -104,9 +126,51 @@ class EvalStep:
             if self.d_in is not self.h_in:
                 self.d_in.copy_(self.h_in)
             self.h_out.copy_(self._body())
+        return self._unpack(n, row, col)
+
+    def _unpack(self, n, row, col):
+        L = self.L
         o = self.h_out.numpy()
         mask = np.zeros((n, L), bool); mask[row, col] = True
+        if self.draw:
+            return o[:n, :L][mask], o[:n, L:2 * L][mask], o[:n, 2 * L].copy(), o[:n, 2 * L + 1].copy()
         return o[:n, :L][mask], o[:n, L:2 * L][mask], o[:n, 2 * L].copy()
+
+    @torch.no_grad()
+    def launch(self, keys, counts, codes):
+        """run()'s first half: inputs in, the graph replayed, the outputs' copy queued; collect() waits for them. The
+        step must not be launched again before its collect()."""
+        assert getattr(self, "_pend", None) is None, "EvalStep.launch: previous launch not collected"
+        n, K = len(counts), self.K
+        h = self.h_in.numpy()
+        h[:n, :35] = keys; h[:n, 35] = counts
+        off = np.r_[0, np.cumsum(counts)]
+        row = np.repeat(np.arange(n), counts)
+        col = np.arange(len(codes)) - np.repeat(off[:-1], counts)
+        h[:n, K:] = 0
+        h[row, K + col] = codes
+        if n < self.B:
+            h[n:] = h[0]
+        if self.graph is not None:
+            if getattr(self, "_event", None) is None:
+                self._event = torch.cuda.Event()
+            self.d_in.copy_(self.h_in, non_blocking=True)
+            self.graph.replay()
+            self.h_out.copy_(self.d_out, non_blocking=True)
+            self._event.record()
+        else:
+            if self.d_in is not self.h_in:
+                self.d_in.copy_(self.h_in)
+            self.h_out.copy_(self._body())
+        self._pend = (n, row, col)
+
+    def collect(self):
+        """run()'s second half: -> run()'s outputs for the launched batch."""
+        n, row, col = self._pend
+        self._pend = None
+        if self.graph is not None:
+            self._event.synchronize()
+        return self._unpack(n, row, col)
 
 
 class GraphedEvaluator:
@@ -115,8 +179,11 @@ class GraphedEvaluator:
 
     BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 
-    def __init__(self, model, device, graphs=True, leaf="q", compile="", compile_buckets=(), ptemp=1.0, topk=0, q0k=None):
+    def __init__(self, model, device, graphs=True, leaf="q", compile="", compile_buckets=(), ptemp=1.0, topk=0, q0k=None,
+                 draw=False):
         self.model, self.device, self.leaf, self.ptemp = model, device, leaf, float(ptemp)
+        self.draw = bool(draw)                          # see EvalStep; False = off
+        self.pool = {}                                  # launch / collect: free EvalSteps per bucket key
         self.topk, self.q0k = int(topk), q0k            # see EvalStep; 0 / None = off
         self.graphs = graphs and device.type == "cuda"
         self.steps = {}
@@ -149,12 +216,42 @@ class GraphedEvaluator:
 
     def _step(self, n):
         B = next(b for b in self.BUCKETS if b >= n)
-        key = (B, self.graphs, self.leaf, self.ptemp) + ((self.topk, self.q0k) if self.topk else ())
+        key = (B, self.graphs, self.leaf, self.ptemp) + ((self.topk, self.q0k) if self.topk else ()) + (("draw",) if self.draw else ())
         if key not in self.steps:
             fwd = self.fwd if self._compiled(B) else self.model
-            self.steps[key] = (EvalStep(fwd, self.device, B, self.graphs, self.leaf, self.ptemp, self.topk, self.q0k)
-                               if self.topk else EvalStep(fwd, self.device, B, self.graphs, self.leaf, self.ptemp))
+            dk = {"draw": True} if self.draw else {}
+            self.steps[key] = (EvalStep(fwd, self.device, B, self.graphs, self.leaf, self.ptemp, self.topk, self.q0k, **dk)
+                               if self.topk else EvalStep(fwd, self.device, B, self.graphs, self.leaf, self.ptemp, **dk))
         return self.steps[key]
+
+    def launch(self, keys, counts, codes):
+        """run() in two halves (see EvalStep.launch): -> a handle for collect(). Batches above the largest bucket are split."""
+        n = len(counts)
+        top = self.BUCKETS[-1]
+        if n > top:
+            off = np.r_[0, np.cumsum(counts)]
+            return [h for s in range(0, n, top)
+                    for h in self.launch(keys[s:s + top], counts[s:s + top], codes[off[s]:off[min(s + top, n)]])]
+        B = next(b for b in self.BUCKETS if b >= n)
+        key = (B, self.graphs, self.leaf, self.ptemp) + ((self.topk, self.q0k) if self.topk else ()) + (("draw",) if self.draw else ())
+        free = self.pool.setdefault(key, [])
+        if free:
+            st = free.pop()
+        else:
+            fwd = self.fwd if self._compiled(B) else self.model
+            dk = {"draw": True} if self.draw else {}
+            st = (EvalStep(fwd, self.device, B, self.graphs, self.leaf, self.ptemp, self.topk, self.q0k, **dk)
+                  if self.topk else EvalStep(fwd, self.device, B, self.graphs, self.leaf, self.ptemp, **dk))
+        st.launch(keys, counts, codes)
+        self.calls += 1; self.positions += n
+        return [(key, st)]
+
+    def collect(self, handle):
+        outs = []
+        for key, st in handle:
+            outs.append(st.collect())
+            self.pool[key].append(st)
+        return outs[0] if len(outs) == 1 else tuple(np.concatenate(x) for x in zip(*outs))
 
     def run(self, keys, counts, codes):
         n = len(counts)

@@ -6,7 +6,15 @@ layers. Some identifiers in the code still carry that name (the `ChessMamba` cla
 `CM_*` environment variables). Version 6.0 was first published as Saturn 6.0 and renamed, since another
 engine already has that name.
 
-Current version: **Cassini 6.2** (network v6, training step 1,200,000). 6.2 runs 6.1's network, search
+Current version: **Cassini 6.3** (network v6, training step 1,200,000). 6.3 keeps 6.2's network, speed
+and clock and changes the search in three ways: a draw the search finds is worth +0.15 to the engine
+instead of 0 (`CM_CONTEMPT`, default -0.15), Syzygy win/draw/loss probes inside the tree at 5 pieces or
+fewer (`CM_TB_TREE`, needs `SyzygyPath`), and flatter priors at the opponent's moves, p^(1/1.5)
+(`CM_POPP`). In paired games against Stockfish 19 at 120 s + 1 s with the research build, the three
+together scored about +14 Elo over 6.2's search on an A100 (400 games, 95% interval +2 to +26) and +13
+on an H100 (160 games, -3 to +29). `CM_CONTEMPT=0 CM_POPP=1 CM_TB_TREE=0` restores 6.2's search.
+
+6.2 runs 6.1's network, search
 settings and speed with a new clock and a bounded start-up handshake. A timed move now stops on time
 alone, uses the whole increment and runs to 97% of the time set for the move; in a simulation of an RTX
 4080 laptop GPU (run on an A100, with the engine's time scaled to that card's measured speed), this
@@ -21,17 +29,23 @@ interval +5 to +44).
 
 ## Strength
 
-Cassini 6.1 (the same network as 6.2) played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) at 120 s
-+ 1 s per game, from 40 openings of an 8-move book, each played with both colours:
+Cassini 6.3 (this release's code and network, in its Linux build, which like the Windows package runs
+without torch.compile) played Stockfish 19 (1 thread, 256 MB hash, 5-man Syzygy) on one NVIDIA H100 at
+120 s + 1 s per game, from 80 openings of an 8-move book, each played with both colours: 160 games,
++0 =148 -12 (46.3%), about 26 Elo below Stockfish (95% interval -40 to -12). The research build of the
+same engine (Linux, with torch.compile, about 10% more positions per second) scored +0 =152 -8 on the
+same 160 games, about 17 Elo below Stockfish (95% interval -29 to -6). The two results are not
+significantly different; the figure above is the one measured with this release's own code.
 
-- on one NVIDIA A100: 80 games, +0 =74 -6, about 26 Elo below Stockfish (95% interval -46 to -6);
-- on one NVIDIA H100: 80 games, +0 =69 -11, about 48 Elo below Stockfish (95% interval -75 to -22).
+Rating estimate: Stockfish 19 on one CPU is rated 3792 on CCRL's Blitz list (November 2026), which puts
+Cassini 6.3 at about 3766 on that scale (95% interval 3752 to 3780). That rests on games against one
+opponent under conditions that are not CCRL's, so it is an estimate, not a CCRL rating.
 
-The two intervals overlap, and Stockfish ran on different CPUs in the two sets. Cassini 6.0, using
-torch.compile (not available on Windows), scored +0 =146 -14 over 160 games on one H100 (45.6%, about 30
-Elo below Stockfish, 95% interval -46 to -15). These are not CCRL conditions. The network was trained on
-standard chess only, and it is weak at Chess960 (+0 =2 -8 in 10 test games against the same Stockfish at
-40 moves in 120 s).
+Earlier versions against the same Stockfish: 6.1 on one A100, 80 games, +0 =74 -6 (about -26 Elo, 95%
+interval -46 to -6); 6.1 on one H100, 80 games, +0 =69 -11 (about -48, -75 to -22); 6.0 with
+torch.compile (not available on Windows) on one H100, on the same 160 games as 6.3 above, +0 =146 -14
+(about -30, -46 to -15). The network was trained on standard chess only, and it is weak at Chess960
+(+0 =2 -8 in 10 test games against the same Stockfish at 40 moves in 120 s).
 
 ## How it works
 
@@ -42,7 +56,8 @@ standard chess only, and it is weak at Chess960 (+0 =2 -8 in 10 test games again
 - **Search** (`gm/puct_rs.py`, `gm/mars_tree.py`): PUCT over a tree kept in Rust (`gm/core_rs`,
   Python module `gmcore`, built on shakmaty). Leaves are evaluated 64 at a time inside CUDA graphs.
   The search also uses tree reuse between moves, a 300k-position evaluation cache, Syzygy probing at
-  the root and a time manager tuned on games.
+  the root and (from 6.3) inside the tree, a draw value, flatter priors at the opponent's moves and a
+  time manager tuned on games.
 - **Training data**: the v6 network is a distillation of Leela Chess Zero. It makes no claim to have
   learned chess on its own:
   - about 520M positions from DeepMind's ChessBench, relabelled with the policy, per-move values and
