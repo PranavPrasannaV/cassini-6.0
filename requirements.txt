@@ -1,5 +1,5 @@
 # Python dependencies. The Rust core (gm/core_rs) is built separately: see README.md.
-torch>=2.1.0
+torch>=2.7.0
 numpy>=1.24.0
 einops>=0.7.0
 chess>=1.10.0

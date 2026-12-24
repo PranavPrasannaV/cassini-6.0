@@ -47,6 +47,7 @@ Pack written by convert() (P positions, M legal moves), every file a plain .npy:
                                         (float32), visits (uint16), prov (uint8), opp_code (uint16, the
                                         opponent's reply, real orientation; 0xFFFF none), game (uint32, chunk
                                         index in the pack), ply (uint16, record index in its game)
+  <prefix>.game.npy     (P,) uint32    V6 chunks only (2026-10-28): the chunk index in the pack (= the game)
 load_packed(prefix) in loader.py opens the first four unchanged.
 
 V7 records (lc0 PR #2348, trainingdata_v7.h; 8396 bytes = the V6 record + d_st, opp_played_idx, next_played_idx,
@@ -386,6 +387,8 @@ def convert(chunk_paths, out_prefix, min_visits=0, log_every=0):
             kind = v
             if v == 7:
                 files["lc7"] = _NpyAppender(out_prefix + ".lc7.npy", LC7_DTYPE)
+            else:
+                files["game"] = _NpyAppender(out_prefix + ".game.npy", np.uint32)
         if v != kind:
             st["bad_chunks"] += 1
             print(f"skip {path}: V{v} records in a V{kind} pack", file=sys.stderr)
@@ -429,6 +432,8 @@ def convert(chunk_paths, out_prefix, min_visits=0, log_every=0):
             l7["game"] = st["chunks"] - 1
             l7["ply"] = np.arange(len(recs))[keep]
             files["lc7"].append(l7)
+        else:
+            files["game"].append(np.full(int(keep.sum()), st["chunks"] - 1, np.uint32))
         mtot += int(cnt.sum())
         st["positions"] += int(keep.sum()); st["moves"] = mtot
         if log_every and (k + 1) % log_every == 0:
@@ -481,10 +486,13 @@ def _build_one(job):
 
 
 def merge(prefixes, out_prefix):
-    """Concatenate packs (all six files, + lc7 for V7 packs: game ids offset per pack) into one, streamed."""
+    """Concatenate packs (all six files, + lc7 for V7 packs / game for V6 packs: game ids offset per pack) into one,
+    streamed."""
     files = {k: None for k in ("boards", "offsets", "moves", "win", "pol", "lc0")}
     if prefixes and os.path.exists(f"{prefixes[0]}.lc7.npy"):
         files["lc7"] = None
+    elif prefixes and os.path.exists(f"{prefixes[0]}.game.npy"):
+        files["game"] = None
     mtot = goff = 0
     for i, pre in enumerate(prefixes):
         arrs = {k: np.load(f"{pre}.{k}.npy", mmap_mode="r") for k in files}
@@ -499,12 +507,17 @@ def merge(prefixes, out_prefix):
                     b = np.array(a[j:j + (1 << 24)])
                     b["game"] += goff
                     files[k].append(b)
+            elif k == "game":
+                for j in range(0, len(a), 1 << 24):
+                    files[k].append(np.asarray(a[j:j + (1 << 24)]) + np.uint32(goff))
             else:
                 for j in range(0, len(a), 1 << 24):
                     files[k].append(np.asarray(a[j:j + (1 << 24)]))
         mtot += int(arrs["offsets"][-1])
         if "lc7" in arrs and len(arrs["lc7"]):
             goff += int(arrs["lc7"]["game"].max()) + 1
+        if "game" in arrs and len(arrs["game"]):
+            goff += int(np.asarray(arrs["game"]).max()) + 1
     for f in files.values():
         f.close()
     return mtot

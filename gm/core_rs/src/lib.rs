@@ -24,6 +24,8 @@ use shakmaty_syzygy::Tablebase;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+mod prover;
+mod tac_scout;
 mod tree;
 
 /// Syzygy tables for in-tree probes, opened once per process by syzygy_open; a Tree probes
@@ -297,6 +299,9 @@ fn chess960() -> bool {
 fn gmcore(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lines>()?;
     m.add_class::<tree::Tree>()?;
+    m.add_class::<tree::NnCache>()?;
+    m.add_class::<prover::ProverPool>()?;
+    m.add_class::<tac_scout::TacScoutPool>()?;
     m.add_function(wrap_pyfunction!(perft, m)?)?;
     m.add_function(wrap_pyfunction!(syzygy_open, m)?)?;
     m.add_function(wrap_pyfunction!(syzygy_wdl, m)?)?;

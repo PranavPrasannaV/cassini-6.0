@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(HERE))           # gm/ for loader, model
 import lc0_v6  # noqa: E402
 from chessbench_map import board_key  # noqa: E402
 
-DEFAULT = "lc0sample"
+DEFAULT = os.environ.get("LC0_SAMPLE_DIR", "lc0sample")
 
 
 def canon_index(mv, black):

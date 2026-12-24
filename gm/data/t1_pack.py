@@ -12,7 +12,13 @@ batch with --lc0 PREFIX --lc0-frac F, plus two per-move arrays that loader.Lc0Lo
   <prefix>.qall.npy     (M,) uint16    round((1 + Q) / 2 * 65535): BT4 search Q of each visited move
   <prefix>.qmask.npy    (M,) uint8     1 where the move was visited (Q target), else 0
 
-    python t1_pack.py OUT_PREFIX LABELS.jsonl [LABELS.jsonl ...] [--min-nodes N]
+    python t1_pack.py OUT_PREFIX LABELS.jsonl [LABELS.jsonl ...] [--min-nodes N] [--cq C]
+
+--cq C > 0 (V10 B1, 2026-11-07; default 0 = the visit share above): the policy target is Gumbel's completed-Q improved
+policy on raw Q, softmax(log P + C * (Qc - max Qc)) over the legal moves, P = BT4's prior (the label's "p"), Qc = the
+search Q of a visited move and v_mix for an unvisited one (Danihelka et al. 2022: the root value mixed with the
+prior-weighted mean Q of the visited moves). No min-max rescaling: mctx's rescaled, (50 + max N) * 0.1 scaled form is
+near-argmax at 2k nodes and gives unvisited moves ~0 again, the target that sank T1 in games.
 """
 import json, os, sys
 
@@ -25,7 +31,22 @@ from chessbench_map import board_key, move_code  # noqa: E402
 from lc0_v6 import LC0_DTYPE, _NpyAppender  # noqa: E402
 
 
-def convert(paths, out, min_nodes=1):
+def completed_q_policy(legal, n, q, p, rq, c):
+    """Gumbel completed-Q improved policy on raw Q (see the module doc) -> probabilities over legal (float64)."""
+    pr = np.array([max(float(p.get(u, 0.0)), 1e-8) for u in legal], np.float64)
+    pr /= pr.sum()
+    vis = np.array([u in q and n.get(u, 0) > 0 for u in legal])
+    qv = np.array([float(q[u]) if v else 0.0 for u, v in zip(legal, vis)], np.float64)
+    ntot = float(sum(n.values()))
+    pv = pr[vis].sum()
+    vmix = (rq + ntot * (pr[vis] * qv[vis]).sum() / pv) / (1.0 + ntot) if pv > 0 else rq
+    qc = np.where(vis, qv, vmix)
+    z = np.log(pr) + c * (qc - qc.max())
+    e = np.exp(z - z.max())
+    return e / e.sum()
+
+
+def convert(paths, out, min_nodes=1, cq=0.0):
     f = {"boards": _NpyAppender(out + ".boards.npy", np.uint8, (35,)),
          "offsets": _NpyAppender(out + ".offsets.npy", np.int64),
          "moves": _NpyAppender(out + ".moves.npy", np.uint16),
@@ -62,7 +83,11 @@ def convert(paths, out, min_nodes=1):
                 f["boards"].append(np.frombuffer(board_key(b.fen()), np.uint8)[None])
                 f["moves"].append(np.array([move_code(u) for u in legal], np.uint16))
                 f["win"].append(np.zeros(len(legal), np.uint16))
-                f["pol"].append(np.array([round(n.get(u, 0) / tot * 65535) for u in legal], np.uint16))
+                if cq > 0:
+                    pi = completed_q_policy(legal, n, q, r.get("p", {}), rq, cq)
+                    f["pol"].append(np.rint(pi * 65535).astype(np.uint16))
+                else:
+                    f["pol"].append(np.array([round(n.get(u, 0) / tot * 65535) for u in legal], np.uint16))
                 f["qall"].append(np.array([round((1 + q[u]) / 2 * 65535) if u in q else 0 for u in legal], np.uint16))
                 f["qmask"].append(np.array([1 if u in q else 0 for u in legal], np.uint8))
                 lc = np.zeros(1, LC0_DTYPE)
@@ -84,7 +109,9 @@ def convert(paths, out, min_nodes=1):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    mn = 1
+    mn, cq = 1, 0.0
     if "--min-nodes" in args:
         i = args.index("--min-nodes"); mn = int(args[i + 1]); del args[i:i + 2]
-    print(convert(args[1:], args[0], mn))
+    if "--cq" in args:
+        i = args.index("--cq"); cq = float(args[i + 1]); del args[i:i + 2]
+    print(convert(args[1:], args[0], mn, cq))

@@ -3,7 +3,10 @@ __pycache__/
 .venv/
 target/
 dist/
+wheels/
+*.whl
 *.pt
+*.pt.tmp
 *.npy
 *.bin
 *.pgn

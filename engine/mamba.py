@@ -52,13 +52,13 @@ class MambaConfig:
     mimo_p: int = 4             # MIMO input/output channels
     use_bcnorm: bool = True     # RMSNorm on B,C projections
     bc_bias: bool = False       # Mamba-3's learnable B/C bias after BCNorm, init 1
-    # (gm/model.py grouped_mamba only; 1 / 0 = v1): bc_groups B/C sets, one per scan channel group instead of
+    # V7 G (gm/model.py grouped_mamba only; 1 / 0 = v1): bc_groups B/C sets, one per scan channel group instead of
     # one shared by every channel; rope_pairs = the complex state as data-dependent RoPE on B/C (rope_proj step x
     # rope_omega frequency, accumulated along each ray) on the first 2 x rope_pairs decay states
     bc_groups: int = 1
     rope_pairs: int = 0
-    rope_bound: float = 0.0     # > 1 = rope step rope_bound x sigmoid (bounded, init 1); 0 = v1 softplus
-    # (grouped_mamba only; False = v1): true MIMO, channel d mixes the mimo_p B / C vectors with its own weights
+    rope_bound: float = 0.0     # V7 round 2: > 1 = rope step rope_bound x sigmoid (bounded, init 1); 0 = v1 softplus
+    # V7 H (grouped_mamba only; False = v1): true MIMO, channel d mixes the mimo_p B / C vectors with its own weights
     # mimo_s / mimo_c (init 1 = the summed B / C of v1) instead of every channel reading their sum
     mimo_mix: bool = False
 
@@ -241,7 +241,7 @@ class Mamba3Block(nn.Module):
                                            .repeat(config.bc_groups, 1))
         if config.mimo_mix:
             assert p > 1, "mimo_mix needs mimo_p > 1"
-            # channel d's state reads sum_p mimo_s[d, p] B_p and is read out by sum_q mimo_c[d, q] C_q (rank p per
+            # V7 H: channel d's state reads sum_p mimo_s[d, p] B_p and is read out by sum_q mimo_c[d, q] C_q (rank p per
             # channel); all ones = the summed B / C every channel shared before
             self.mimo_s = nn.Parameter(torch.ones(d_inner, p))
             self.mimo_c = nn.Parameter(torch.ones(d_inner, p))
@@ -287,7 +287,7 @@ class Mamba3Block(nn.Module):
         return torch.tanh(self.track_theta.float())
 
     def _plain(self):
-        assert self.config.bc_groups == 1 and not self.config.rope_pairs and not self.config.mimo_mix,\
+        assert self.config.bc_groups == 1 and not self.config.rope_pairs and not self.config.mimo_mix, \
             "bc_groups / rope_pairs / mimo_mix run only in gm/model.py grouped_mamba (the ray scan modes)"
 
     def forward(self, x):

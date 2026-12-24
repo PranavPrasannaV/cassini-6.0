@@ -26,7 +26,10 @@ from puct_rs import PuctRS  # noqa: E402
 ARMS = ("base:;cf:cpuct_factor=3.894;cfh:cpuct_factor=1.947;col:collide=1;pt:ptemp=1.36;fpu:q0=fpu;bq:bestq=0.3;"
         "qk:leaf=qk;qkf:leaf=qk,q0=topk;"
         # cfh, qk and col together: the three arms that were not worse than base on their own
-        "cqc:cpuct_factor=1.947,leaf=qk,collide=1")
+        "cqc:cpuct_factor=1.947,leaf=qk,collide=1;"
+        # R1 asymmetric reply search (2026-11-06): the opponent's priors flatter (temperature, uniform floor) or
+        # shifted toward the replies the Q head rates best for the opponent; our own nodes unchanged
+        "po15:popp=1.5;po2:popp=2.0;po3:popp=3.0;pm25:pmix_opp=0.25;pq50:pq_opp=0.5")
 
 
 def parse_arms(spec):

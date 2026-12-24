@@ -33,9 +33,12 @@ def from_cb(pieces, glob, ep_sq, win, legal):
             "mlt": torch.zeros(B, device=pieces.device), "mlmask": ~t}
 
 
-# keys only some sources carry (loader.Lc0Loader aux7), with their "no target" fill
-AUX_FILL = {"qst": (torch.float32, 0.5), "qstmask": (torch.bool, False), "oppt": (torch.int64, 0),
-            "oppmask": (torch.bool, False)}
+# keys only some sources carry (loader.Lc0Loader aux7 / V11), with their "no target" fill
+AUX_FILL = {"qst": (torch.float32, 0.5), "qstmask": (torch.bool, False), "dst": (torch.float32, 0.0), "dstmask": (torch.bool, False), "oppt": (torch.int64, 0),
+            "oppmask": (torch.bool, False),
+            "rkg": (torch.int64, 0), "rkb": (torch.int64, 0), "rkm": (torch.bool, False),   # V10 B4 rank pairs
+            "wdlmask": (torch.bool, False), "res_ev": (torch.float32, 0.5), "errmask": (torch.bool, False),
+            "rep": (torch.int64, 0)}
 
 
 def cat(batches):
@@ -48,6 +51,11 @@ def cat(batches):
         if k in AUX_FILL and not all(k in b for b in batches):
             dt, v = AUX_FILL[k]
             out[k] = torch.cat([b[k] if k in b else torch.full((b["vt"].shape[0],), v, dtype=dt, device=b["vt"].device)
+                                for b in batches])
+            continue
+        if k in ("wdlt", "hist", "hist_mask") and not all(k in b for b in batches):
+            ref = next(b[k] for b in batches if k in b)
+            out[k] = torch.cat([b[k] if k in b else torch.zeros((b["vt"].shape[0], *ref.shape[1:]), dtype=ref.dtype, device=ref.device)
                                 for b in batches])
             continue
         if k == "pol":

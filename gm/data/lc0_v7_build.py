@@ -1,6 +1,6 @@
 """Download Lc0's 2026 V7 training corpora, convert them and store the packs in blob storage.
 
-    python lc0_v7_build.py RUN PART NPARTS [PROCS] [--dry]
+    python lc0_v7_build.py RUN PART NPARTS [PROCS] [NEWEST] [--dry]
 
 RUN is a corpus directory of https://storage.lczero.org/files/training_data/ (k2hybrid-bt4tf13g-v7op1: 172 tars,
 44.4 GB; cleanvisits-bt4tf13g-v7op1: 224 tars, 64.3 GB). This job takes the tars i with i % NPARTS == PART and, PROCS
@@ -11,7 +11,9 @@ at a time, per tar:
     to blob lc7pack/RUN/STEM.*.npy, then a STEM.done marker holding the conversion stats
   4 deletes the local files
 A tar whose .done marker is in blob is skipped, so an interrupted job resumes. The stats of this part go to
-results/v6/lc7_RUN_pPART.json. --dry lists what would run.
+results/v6/lc7_RUN_pPART.json. --dry lists what would run. NEWEST (2026-10-28, test91): only the newest N tars of
+2025-2026 (before the PART split). A run of V6 records (no V7 fields) gives six files per tar: lc7.npy is uploaded only
+when the converter wrote one, and the .done marker is the completeness signal either way.
 """
 import json, os, re, subprocess, sys, time
 from multiprocessing import Pool
@@ -70,14 +72,16 @@ def one(job):
         return {"tar": name, "error": "raw upload failed"}
     st = L.convert(local_tar(tar), pre)
     t2 = time.time()
-    for k in KEYS:
+    for k in KEYS + ("game",):
+        if k in ("lc7", "game") and not os.path.exists(f"{pre}.{k}.npy"):   # lc7: V7 tars only; game: V6 tars only
+            continue
         if not az(f"{pre}.{k}.npy", f"{base}/lc7pack/{run}/{stem}.{k}.npy?{sas}"):
             return {"tar": name, "error": f"pack upload failed ({k})"}
     st.update(tar=name, bytes=size, s_download=round(t1 - t0, 1), s_convert=round(t2 - t1, 1), s_total=round(time.time() - t0, 1))
     open(pre + ".done", "w").write(json.dumps(st))
     if not az(pre + ".done", f"{base}/lc7pack/{run}/{stem}.done?{sas}"):
         return {"tar": name, "error": "marker upload failed"}
-    for f in [tar, pre + ".done"] + [f"{pre}.{k}.npy" for k in KEYS]:
+    for f in [tar, pre + ".done"] + [f"{pre}.{k}.npy" for k in KEYS + ("game",)]:
         if os.path.exists(f):
             os.remove(f)
     return st
@@ -88,7 +92,10 @@ def main():
     dry = "--dry" in sys.argv
     run, part, nparts = args[0], int(args[1]), int(args[2])
     procs = int(args[3]) if len(args) > 3 else max(1, os.cpu_count() - 2)
-    tars = L.list_tars(run, years=("2026",), min_bytes=1 << 20)
+    newest = int(args[4]) if len(args) > 4 else 0
+    tars = L.list_tars(run, years=("2025", "2026") if newest else ("2026",), min_bytes=1 << 20)
+    if newest:
+        tars = sorted(tars)[-newest:]
     mine = [t for i, t in enumerate(tars) if i % nparts == part]
     done = {os.path.basename(n)[:-5] for n in (blob_names(f"lc7pack/{run}/") if not dry else set()) if n.endswith(".done")}
     todo = [(run, n, s) for n, s in mine if n[:-4] not in done]

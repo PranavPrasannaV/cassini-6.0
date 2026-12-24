@@ -1,4 +1,4 @@
-"""CM_FUSE=4 (opt-in): fused elementwise kernels for a plain attention layer's inference forward, as PTX
+"""CM_FUSE=4 (opt-in, 2026-10-28): fused elementwise kernels for a plain attention layer's inference forward, as PTX
 launched through the CUDA driver API (ctypes on nvcuda.dll / libcuda.so.1): no compiler, Triton or extension build on
 the machine that runs the engine. Each kernel replaces two or three PyTorch passes:
 
@@ -346,7 +346,7 @@ def selfcheck(device, D=1024, F=2048, L=64, B=3, seed=0):
         so = swiglu(ab)
         assert _close(so, sr, 1), f"swiglu {dt}: {(so.float() - sr.float()).abs().max().item()}"
         gb, st = (rn(B, 8, 64, 64) * 2).to(dt), rn(8, 64, 64)
-        assert torch.equal(bias(gb, st), torch.add(gb, st, out=torch.empty(gb.shape, dtype=dt, device=device))),\
+        assert torch.equal(bias(gb, st), torch.add(gb, st, out=torch.empty(gb.shape, dtype=dt, device=device))), \
             f"bias {dt}"
     torch.cuda.synchronize(device)
 

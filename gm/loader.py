@@ -187,6 +187,174 @@ def move_index(code, black):
     return torch.where(under, under_idx, fr * 64 + to)
 
 
+def decode_hist(hist_boards, black):
+    """V11: past board keys hist_boards (B, K, 35) uint8 (real orientation, zero-padded before game start)
+    and current side-to-move black (B,) bool -> (hist_pieces (B, K, 64) long in current STM frame,
+    hist_mask (B, K) bool)."""
+    B, K, _ = hist_boards.shape
+    dev = hist_boards.device
+    mask = (hist_boards[:, :, :32] != 0).any(dim=-1)                # (B, K) bool; a real board always has 2 kings
+    b = hist_boards[:, :, :32].long()
+    nib = torch.stack([b & 15, b >> 4], dim=-1).reshape(B, K, 64)   # a1..h8 real orientation
+    sq = torch.arange(64, device=dev)
+    src = torch.where(black[:, None, None], sq ^ 56, sq).expand(B, K, 64)
+    hp = torch.gather(nib, 2, src)
+    sw = torch.where(hp == 0, hp, torch.where(hp <= 6, hp + 6, hp - 6))
+    hp = torch.where(black[:, None, None], sw, hp)
+    hp = hp.masked_fill(~mask.unsqueeze(-1), 0)
+    return hp, mask
+
+
+def _gather_hist_rep(boards_arr, idx, hist_k, game_arr, ply_arr):
+    """CPU helper: gather past hist_k-1 boards (B, hist_k-1, 35) uint8 and exact repetition count (B,) uint8
+    (prior occurrences within halfmove plies of the same game, clamped to 2)."""
+    B = len(idx)
+    K = hist_k - 1
+    hb = np.zeros((B, K, 35), dtype=np.uint8)
+    rep = np.zeros(B, dtype=np.uint8)
+    if game_arr is None:
+        return torch.from_numpy(hb), torch.from_numpy(rep)
+    g0 = np.asarray(game_arr[idx])
+    p0 = np.asarray(ply_arr[idx]) if ply_arr is not None else None
+    valid = np.ones(B, dtype=bool)
+    for t in range(1, hist_k):
+        j = np.maximum(idx - t, 0)
+        ok = valid & (idx >= t) & (np.asarray(game_arr[j]) == g0)
+        if p0 is not None:
+            ok &= (p0 >= t) & (np.asarray(ply_arr[j]) == (p0 - t))
+        if ok.any():
+            hb[ok, t - 1] = boards_arr[j[ok]]
+        valid = ok
+    # Repetition count: only positions with halfmove >= 4 can repeat a prior position in the same game
+    cur = np.asarray(boards_arr[idx])
+    hm = cur[:, 34]
+    cand = np.nonzero(hm >= 4)[0]
+    for r in cand:
+        i = int(idx[r])
+        h = min(int(hm[r]), i)
+        if h < 4:
+            continue
+        gi = int(g0[r])
+        key = cur[r, :34]
+        cnt = 0
+        # Same side to move occurs every 2 plies backwards
+        for d in range(2, h + 1, 2):
+            j = i - d
+            if int(game_arr[j]) != gi:
+                break
+            if np.array_equal(boards_arr[j, :34], key):
+                cnt += 1
+                if cnt >= 2:
+                    break
+        rep[r] = cnt
+    return torch.from_numpy(hb), torch.from_numpy(rep)
+
+
+def _decode_lc0_item(item, device, w_root, qmin, policy_only, wdl, err, hist_k, best_q=False, val_q_only=False, pol_temp=1.0):
+    boards, row, mv, pol, codes, f = item
+    d = device
+    boards, row, mv, pol, codes = (t.to(d, non_blocking=True) for t in (boards, row, mv, pol, codes))
+    f = {k: v.to(d, non_blocking=True) for k, v in f.items()}
+    B = boards.shape[0]
+    pieces, glob, ep_sq = decode_board(boards)
+    black = glob[:, 14].bool()
+    idx = move_index(mv.long(), black[row])
+    legal = torch.zeros(B, NUM_MOVES, dtype=torch.bool, device=d)
+    legal[row, idx] = True
+    pt = torch.zeros(B, NUM_MOVES, device=d)
+    pt[row, idx] = pol.float() / 65535.0
+    pt_sum = pt.sum(-1)
+    pt = pt / pt_sum.unsqueeze(-1).clamp_min(1e-6)
+    if pol_temp != 1.0:
+        pt = torch.where(legal & (pt_sum.unsqueeze(-1) > 1e-6), pt.clamp_min(1e-12).pow(1.0 / pol_temp), torch.zeros_like(pt))
+        pt = pt / pt.sum(-1, keepdim=True).clamp_min(1e-6)
+    r = torch.arange(B, device=d)
+    win = torch.zeros(B, NUM_MOVES, device=d)
+    qmask = torch.zeros_like(legal)
+    bi = move_index(codes[:, 0].long(), black); pi = move_index(codes[:, 1].long(), black)
+    if "qall" in f:                             # t1_pack: every searched move's Q
+        win[row, idx] = f["qall"] / 65535.0
+        qmask[row, idx] = f["qmask_all"] > 0
+        if qmin > 0:
+            qmask[row, idx] &= pol.float() >= qmin * 65535.0 - 0.5
+    else:
+        # played first, best second: when they coincide the best move's value wins
+        win[r, pi] = (1 + f["played_q"]) / 2; qmask[r, pi] = True
+        win[r, bi] = (1 + f["best_q"]) / 2; qmask[r, bi] = True
+    qmask &= legal
+    rq_k = "best_q" if best_q else "root_q"
+    rd_k = "best_d" if best_q else "root_d"
+    vt = w_root * (1 + f[rq_k]) / 2 + (1 - w_root) * (1 + f["result_q"]) / 2
+    t = torch.ones(B, dtype=torch.bool, device=d)
+    pmask_ok = pt_sum > 1e-6
+    vmask_ok = torch.isfinite(vt)
+    ml_raw = f["plies_left"]
+    mlmask_ok = torch.isfinite(ml_raw) & (ml_raw >= 0)
+    out = {"pieces": pieces, "glob": glob, "ep_sq": ep_sq, "legal": legal, "win": win,
+           "qmask": qmask, "pol": pt, "ptgt": pmask_ok, "pmask": pmask_ok,
+           "vt": vt.nan_to_num(0.5).clamp(0, 1), "vmask": vmask_ok,
+           "mlt": ml_raw.nan_to_num(0.0).clamp_min(0), "mlmask": mlmask_ok}
+    if wdl and rd_k in f:
+        qm = w_root * f[rq_k] + (1 - w_root) * f["result_q"]
+        dm = w_root * f[rd_k] + (1 - w_root) * f["result_d"]
+        ok = torch.isfinite(qm) & torch.isfinite(dm)
+        qm_c, dm_c = qm.nan_to_num(0.0), dm.nan_to_num(0.0).clamp(0.0, 1.0)
+        w3 = torch.stack([(1.0 + qm_c - dm_c) * 0.5, dm_c, (1.0 - qm_c - dm_c) * 0.5], dim=-1).clamp(0.0, 1.0)
+        out["wdlt"] = w3 / w3.sum(-1, keepdim=True).clamp_min(1e-6)
+        out["wdlmask"] = ok & (w3.sum(-1) > 0.5)
+    if err:
+        rq = f["result_q"]
+        out["errmask"] = torch.isfinite(rq)
+        out["res_ev"] = ((1.0 + rq.nan_to_num(0.0)) * 0.5).clamp(0.0, 1.0)
+    if hist_k > 1 and "hist_boards" in f:
+        hp, hm = decode_hist(f["hist_boards"], black)
+        out["hist"] = hp
+        out["hist_mask"] = hm
+        out["rep"] = f["rep"].long().clamp(0, 2)
+    if "q_st" in f:                                   # aux7
+        qs = f["q_st"]
+        out["qstmask"] = torch.isfinite(qs)
+        out["qst"] = ((1 + qs.nan_to_num(0.0)) / 2).clamp(0, 1)
+        if "d_st" in f:
+            ds = f["d_st"]
+            out["dstmask"] = torch.isfinite(ds)
+            out["dst"] = ds.nan_to_num(0.0).clamp(0.0, 1.0)
+        oc = f["opp_code"]
+        pr = oc >> 12
+        # 0xFFFF = no reply (game end / next record skipped); the opponent's under-promotions land on canonical
+        # rank 1, where PairHead has no under-promotion slots: no target
+        ok = (oc != 0xFFFF) & ~((pr >= 1) & (pr <= 3))
+        out["oppt"] = torch.where(ok, move_index(oc, black), torch.zeros_like(oc))
+        out["oppmask"] = ok
+    if "rk_good" in f:                                # B4: the pair, and no value / moves-left target
+        out["rkg"] = move_index(f["rk_good"], black)
+        out["rkb"] = move_index(f["rk_bad"], black)
+        out["rkm"] = legal[r, out["rkg"]] & legal[r, out["rkb"]]
+        out["vmask"] = torch.zeros_like(t)
+        out["mlmask"] = torch.zeros_like(t)
+    if policy_only:
+        out["vmask"] = torch.zeros_like(t)
+        out["mlmask"] = torch.zeros_like(t)
+        out["qmask"] = torch.zeros_like(out["qmask"])
+        if "wdlmask" in out:
+            out["wdlmask"] = torch.zeros_like(t)
+        if "errmask" in out:
+            out["errmask"] = torch.zeros_like(t)
+    if val_q_only:
+        out["ptgt"] = torch.zeros_like(t)
+        out["pmask"] = torch.zeros_like(t)
+        out["mlmask"] = torch.zeros_like(t)
+        if "errmask" in out:
+            out["errmask"] = torch.zeros_like(t)
+        if "rep" in out:
+            no_rep = (out["rep"] == 0)
+            out["vmask"] = out["vmask"] & no_rep
+            out["qmask"] = out["qmask"] & no_rep.unsqueeze(1)
+            if "wdlmask" in out:
+                out["wdlmask"] = out["wdlmask"] & no_rep
+    return out
+
+
 class Lc0Loader(GroupedLoader):
     """Batches of an Lc0 pack (data/lc0_v6.py convert): same sampling and resume cursor as
     GroupedLoader, plus each move's visit probability and the per-position Lc0 values.
@@ -197,13 +365,34 @@ class Lc0Loader(GroupedLoader):
       value          w_root * (1 + root_q)/2 + (1 - w_root) * (1 + result_q)/2
       moves left     plies_left (a moves-left head is trained on these rows only)"""
 
-    def __init__(self, prefix, batch_size, device, w_root=0.75, qmin=0.0, aux7=False, **kw):
+    def __init__(self, prefix, batch_size, device, w_root=0.75, qmin=0.0, aux7=False, policy_only=False,
+                 wdl=False, err=False, hist_k=0, best_q=False, val_q_only=False, pol_temp=1.0, **kw):
         self.pol = np.load(prefix + ".pol.npy", mmap_mode="r")
+        # policy_only (2026-11-15, B1 follow-up; off by default): the rows train the policy only (no value, Q or
+        # moves-left target), so a pack whose value labels drift the value head (v10a) can still teach its policy
+        self.policy_only = bool(policy_only)
         self.lc0 = np.load(prefix + ".lc0.npy", mmap_mode="r")
         self.w_root = w_root
+        self.wdl = bool(wdl)
+        self.err = bool(err)
+        self.hist_k = int(hist_k)
+        self.best_q = bool(best_q)
+        self.val_q_only = bool(val_q_only)
+        self.pol_temp = float(pol_temp)
         # aux7 (opt-in): a V7 pack's lc7 rows (data/lc0_v6.py) -> the batch keys qst / qstmask (Lc0's short-term
-        # value q_st as expected score) and oppt / oppmask (the opponent's reply to the played move)
-        self.lc7 = np.load(prefix + ".lc7.npy", mmap_mode="r") if aux7 else None
+        # value q_st as expected score) and oppt / oppmask (the opponent's reply to the played move).
+        # Tolerates a V6 pack (no .lc7.npy) when mixed in MultiLc0Loader.
+        lc7_path = prefix + ".lc7.npy"
+        self.lc7 = np.load(lc7_path, mmap_mode="r") if (aux7 and os.path.exists(lc7_path)) else None
+        # V11 history: game & ply indices for reconstructing past hist_k-1 boards and repetition count
+        self.game_arr = self.ply_arr = None
+        if self.hist_k > 1:
+            if os.path.exists(lc7_path):
+                l7m = self.lc7 if self.lc7 is not None else np.load(lc7_path, mmap_mode="r")
+                self.game_arr = l7m["game"]
+                self.ply_arr = l7m["ply"]
+            elif os.path.exists(prefix + ".game.npy"):
+                self.game_arr = np.load(prefix + ".game.npy", mmap_mode="r")
         # qmin (0 = off): on t1_pack packs, a per-move Q target only for moves that hold at least
         # this share of the root visits (0.0375 ~ 30 of BT4's 800 nodes); a single-visit Q is noise
         self.qmin = float(qmin)
@@ -213,7 +402,48 @@ class Lc0Loader(GroupedLoader):
         if os.path.exists(prefix + ".qmask.npy"):
             self.qall = np.load(prefix + ".qall.npy", mmap_mode="r")
             self.qmask_all = np.load(prefix + ".qmask.npy", mmap_mode="r")
+        # V10 B4 (2026-11-11): a data/b4_pack.py pack carries OUT.rank.npy (one SF-preferred / v6-preferred move pair per
+        # position) -> batch keys rkg / rkb / rkm for train.py's margin loss; such rows keep their policy and per-move Q
+        # anchors but have no value or moves-left target
+        self.rkpairs = np.load(prefix + ".rank.npy", mmap_mode="r") if os.path.exists(prefix + ".rank.npy") else None
+        # V13 p4: history-only book rows have visits == 0; sample only playable rows while preserving full history indexing!
+        self.sub = None
+        if os.path.exists(lc7_path):
+            l7_v = (self.lc7 if self.lc7 is not None else np.load(lc7_path, mmap_mode="r"))["visits"]
+            if (l7_v == 0).any():
+                self.sub = np.nonzero(l7_v > 0)[0]
         super().__init__(prefix, batch_size, device, **kw)
+        if self.game_arr is not None:
+            assert len(self.game_arr) == len(self.arrs[0]), f"Lc0Loader {prefix}: game_arr len {len(self.game_arr)} != boards len {len(self.arrs[0])}"
+
+    def _gather_item(self, idx):
+        boards, row, mv, _ = gather(self.arrs, idx)
+        offsets = self.arrs[1]
+        lo, hi = np.asarray(offsets[idx]), np.asarray(offsets[idx + 1])
+        cnt = (hi - lo).astype(np.int64)
+        flat = np.repeat(lo - np.r_[0, np.cumsum(cnt)[:-1]], cnt) + np.arange(cnt.sum())
+        pol = torch.from_numpy(self.pol[flat].astype(np.int32))
+        lc = self.lc0[idx]
+        lkeys = ("root_q", "best_q", "played_q", "result_q", "plies_left") + ((("best_d", "result_d") if self.best_q else ("root_d", "result_d")) if self.wdl else ())
+        f = {k: torch.from_numpy(np.ascontiguousarray(lc[k]).astype(np.float32)) for k in lkeys}
+        codes = torch.from_numpy(np.stack([lc["best_code"], lc["played_code"]], 1).astype(np.int32))
+        if self.qall is not None:
+            f["qall"] = torch.from_numpy(self.qall[flat].astype(np.float32))
+            f["qmask_all"] = torch.from_numpy(self.qmask_all[flat].astype(np.float32))
+        if self.lc7 is not None:                  # aux7
+            l7 = self.lc7[idx]
+            f["q_st"] = torch.from_numpy(np.ascontiguousarray(l7["q_st"]).astype(np.float32))
+            f["d_st"] = torch.from_numpy(np.ascontiguousarray(l7["d_st"]).astype(np.float32))
+            f["opp_code"] = torch.from_numpy(np.ascontiguousarray(l7["opp_code"]).astype(np.int64))
+        if self.hist_k > 1:
+            hb, rep = _gather_hist_rep(self.arrs[0], idx, self.hist_k, self.game_arr, self.ply_arr)
+            f["hist_boards"] = hb
+            f["rep"] = rep
+        if self.rkpairs is not None:              # B4 (not self.rank: the DDP rank)
+            rk = self.rkpairs[idx]
+            f["rk_good"] = torch.from_numpy(np.ascontiguousarray(rk["good_code"]).astype(np.int64))
+            f["rk_bad"] = torch.from_numpy(np.ascontiguousarray(rk["bad_code"]).astype(np.int64))
+        return (boards, row, mv, pol, codes, f)
 
     def _producer(self):
         while not self._stop:
@@ -221,76 +451,101 @@ class Lc0Loader(GroupedLoader):
             for b in range(self.skip, self.per_epoch):
                 if self._stop:
                     return
-                idx = np.sort(perm[b * self.B:(b + 1) * self.B])
-                boards, row, mv, _ = gather(self.arrs, idx)
-                offsets = self.arrs[1]
-                lo, hi = np.asarray(offsets[idx]), np.asarray(offsets[idx + 1])
-                cnt = (hi - lo).astype(np.int64)
-                flat = np.repeat(lo - np.r_[0, np.cumsum(cnt)[:-1]], cnt) + np.arange(cnt.sum())
-                pol = torch.from_numpy(self.pol[flat].astype(np.int32))
-                lc = self.lc0[idx]
-                f = {k: torch.from_numpy(np.ascontiguousarray(lc[k]).astype(np.float32))
-                     for k in ("root_q", "best_q", "played_q", "result_q", "plies_left")}
-                codes = torch.from_numpy(np.stack([lc["best_code"], lc["played_code"]], 1).astype(np.int32))
-                if self.qall is not None:
-                    f["qall"] = torch.from_numpy(self.qall[flat].astype(np.float32))
-                    f["qmask_all"] = torch.from_numpy(self.qmask_all[flat].astype(np.float32))
-                if self.lc7 is not None:                  # aux7
-                    l7 = self.lc7[idx]
-                    f["q_st"] = torch.from_numpy(np.ascontiguousarray(l7["q_st"]).astype(np.float32))
-                    f["opp_code"] = torch.from_numpy(np.ascontiguousarray(l7["opp_code"]).astype(np.int64))
-                out = (boards, row, mv, pol, codes, f)
+                sel = perm[b * self.B:(b + 1) * self.B]
+                idx = np.sort(self.sub[sel] if self.sub is not None else sel)
+                out = self._gather_item(idx)
                 if torch.cuda.is_available():
-                    out = (*(t.pin_memory() for t in out[:5]), {k: v.pin_memory() for k, v in f.items()})
+                    out = (*(t.pin_memory() for t in out[:5]), {k: v.pin_memory() for k, v in out[5].items()})
                 self.q.put(out)
             self.skip = 0
             self.epoch += 1
 
     def __next__(self):
-        boards, row, mv, pol, codes, f = self.q.get()
-        d = self.device
-        boards, row, mv, pol, codes = (t.to(d, non_blocking=True) for t in (boards, row, mv, pol, codes))
-        f = {k: v.to(d, non_blocking=True) for k, v in f.items()}
-        B = boards.shape[0]
-        pieces, glob, ep_sq = decode_board(boards)
-        black = glob[:, 14].bool()
-        idx = move_index(mv.long(), black[row])
-        legal = torch.zeros(B, NUM_MOVES, dtype=torch.bool, device=d)
-        legal[row, idx] = True
-        pt = torch.zeros(B, NUM_MOVES, device=d)
-        pt[row, idx] = pol.float() / 65535.0
-        pt = pt / pt.sum(-1, keepdim=True).clamp_min(1e-6)
-        r = torch.arange(B, device=d)
-        win = torch.zeros(B, NUM_MOVES, device=d)
-        qmask = torch.zeros_like(legal)
-        bi = move_index(codes[:, 0].long(), black); pi = move_index(codes[:, 1].long(), black)
-        if "qall" in f:                             # t1_pack: every searched move's Q
-            win[row, idx] = f["qall"] / 65535.0
-            qmask[row, idx] = f["qmask_all"] > 0
-            if self.qmin > 0:
-                qmask[row, idx] &= pol.float() >= self.qmin * 65535.0 - 0.5
-        else:
-            # played first, best second: when they coincide the best move's value wins
-            win[r, pi] = (1 + f["played_q"]) / 2; qmask[r, pi] = True
-            win[r, bi] = (1 + f["best_q"]) / 2; qmask[r, bi] = True
-        qmask &= legal
-        vt = self.w_root * (1 + f["root_q"]) / 2 + (1 - self.w_root) * (1 + f["result_q"]) / 2
-        t = torch.ones(B, dtype=torch.bool, device=d)
-        out = {"pieces": pieces, "glob": glob, "ep_sq": ep_sq, "legal": legal, "win": win,
-               "qmask": qmask, "pol": pt, "ptgt": t, "pmask": t, "vt": vt.clamp(0, 1), "vmask": t,
-               "mlt": f["plies_left"].clamp_min(0), "mlmask": t}
-        if "q_st" in f:                                   # aux7
-            qs = f["q_st"]
-            out["qstmask"] = torch.isfinite(qs)
-            out["qst"] = ((1 + qs.nan_to_num(0.0)) / 2).clamp(0, 1)
-            oc = f["opp_code"]
-            pr = oc >> 12
-            # 0xFFFF = no reply (game end / next record skipped); the opponent's under-promotions land on canonical
-            # rank 1, where PairHead has no under-promotion slots: no target
-            ok = (oc != 0xFFFF) & ~((pr >= 1) & (pr <= 3))
-            out["oppt"] = torch.where(ok, move_index(oc, black), torch.zeros_like(oc))
-            out["oppmask"] = ok
-        return out
+        return _decode_lc0_item(self.q.get(), self.device, self.w_root, self.qmin, self.policy_only,
+                                self.wdl, self.err, self.hist_k, best_q=self.best_q, val_q_only=self.val_q_only,
+                                pol_temp=self.pol_temp)
+
+
+class MultiLc0Loader:
+    """V11: proportional mixture of multiple Lc0 packs (comma-separated prefixes) into one batch of size batch_size."""
+
+    def __init__(self, prefixes, batch_size, device, **kw):
+        ps = [p.strip() for p in (prefixes.split(",") if isinstance(prefixes, str) else prefixes) if p.strip()]
+        assert ps, "MultiLc0Loader: empty prefix list"
+        sizes = [len(np.load(p + ".boards.npy", mmap_mode="r")) for p in ps]
+        tot = sum(sizes)
+        bs = [max(1, int(round(batch_size * s / tot))) for s in sizes]
+        diff = batch_size - sum(bs)
+        order = sorted(range(len(bs)), key=lambda i: -sizes[i])
+        k = 0
+        while diff != 0:
+            i = order[k % len(order)]
+            if diff > 0:
+                bs[i] += 1; diff -= 1
+            elif bs[i] > 1:
+                bs[i] -= 1; diff += 1
+            k += 1
+        self.loaders = [Lc0Loader(p, b, device, **kw) for p, b in zip(ps, bs)]
+        self.n = tot
+        self.B = batch_size
+        self.per_epoch = min(l.per_epoch for l in self.loaders)
+        self.epoch = self.loaders[0].epoch
+        self.skip = self.loaders[0].skip
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        parts = [next(l) for l in self.loaders]
+        return parts[0] if len(parts) == 1 else targets.cat(parts)
+
+    def close(self):
+        for l in self.loaders:
+            l.close()
+
+
+def lc0_fixed_batches(prefix, batch_size, k, w_root=0.75, aux7=False, wdl=False, err=False, hist_k=0, best_q=False, rank=0, world=1):
+    """V11: first k fixed validation batches from an Lc0 pack (CPU tuples), decoded on device via decode_lc0_val()."""
+    arrs = load_packed(prefix)
+    pol_arr = np.load(prefix + ".pol.npy", mmap_mode="r")
+    lc0_arr = np.load(prefix + ".lc0.npy", mmap_mode="r")
+    lc7_path = prefix + ".lc7.npy"
+    lc7_arr = np.load(lc7_path, mmap_mode="r") if (aux7 and os.path.exists(lc7_path)) else None
+    game_arr = ply_arr = None
+    if hist_k > 1:
+        if os.path.exists(lc7_path):
+            l7m = lc7_arr if lc7_arr is not None else np.load(lc7_path, mmap_mode="r")
+            game_arr, ply_arr = l7m["game"], l7m["ply"]
+        elif os.path.exists(prefix + ".game.npy"):
+            game_arr = np.load(prefix + ".game.npy", mmap_mode="r")
+    perm = np.random.default_rng(0).permutation(len(arrs[0]))[rank::world]
+    batches = []
+    lkeys = ("root_q", "best_q", "played_q", "result_q", "plies_left") + ((("best_d", "result_d") if best_q else ("root_d", "result_d")) if wdl else ())
+    for s in range(k):
+        idx = np.sort(perm[s * batch_size:(s + 1) * batch_size])
+        boards, row, mv, _ = gather(arrs, idx)
+        offsets = arrs[1]
+        lo, hi = np.asarray(offsets[idx]), np.asarray(offsets[idx + 1])
+        cnt = (hi - lo).astype(np.int64)
+        flat = np.repeat(lo - np.r_[0, np.cumsum(cnt)[:-1]], cnt) + np.arange(cnt.sum())
+        pol = torch.from_numpy(pol_arr[flat].astype(np.int32))
+        lc = lc0_arr[idx]
+        f = {kk: torch.from_numpy(np.ascontiguousarray(lc[kk]).astype(np.float32)) for kk in lkeys}
+        codes = torch.from_numpy(np.stack([lc["best_code"], lc["played_code"]], 1).astype(np.int32))
+        if lc7_arr is not None:
+            l7 = lc7_arr[idx]
+            f["q_st"] = torch.from_numpy(np.ascontiguousarray(l7["q_st"]).astype(np.float32))
+            f["opp_code"] = torch.from_numpy(np.ascontiguousarray(l7["opp_code"]).astype(np.int64))
+        if hist_k > 1:
+            hb, rep = _gather_hist_rep(arrs[0], idx, hist_k, game_arr, ply_arr)
+            f["hist_boards"] = hb
+            f["rep"] = rep
+        batches.append((boards, row, mv, pol, codes, f))
+    return batches
+
+
+def decode_lc0_val(item, device, w_root=0.75, wdl=False, err=False, hist_k=0, best_q=False):
+    return _decode_lc0_item(item, device, w_root, 0.0, False, wdl, err, hist_k, best_q=best_q)
 
 
 BT4_MOVE_KEYS = ("win", "qmask")      # per-move arrays of a --topk pack (data/bt4_label.py)
@@ -479,7 +734,7 @@ class Bt4Loader(GroupedLoader):
       v_src  "sf" the best move's Stockfish win probability (default); "bt4" BT4's expected score
              (1 + q) / 2 for the side to move; "mix" their mix-weighted mean
     Both teachers score the mover's expected result in [0, 1], so the mix is in one unit.
-      wdl_src "none" (default) or "bt4": BT4's win / draw / loss probabilities for the side to
+      wdl_src "none" (default) or "bt4" (V10 B3, 2026-11-07): BT4's win / draw / loss probabilities for the side to
              move as b["wdlt"] (B, 3), with b["wdlmask"] (rows whose three sum to more than 0.5)."""
 
     def __init__(self, prefix, src, batch_size, device, q_src="sf", v_src="sf", mix=0.5, ml_src="none", subset=0,

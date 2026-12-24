@@ -103,6 +103,35 @@ class Clock:
             self.rate = r if self.rate is None else 0.7 * self.rate + 0.3 * r
 
 
+class Clock3(Clock):
+    """Clock v3 (2026-11-16, opt-in --clock v3; V10 T1): Clock's search (visit budget from the measured rate, stop at
+    df = 0.9 of the move's time) with a flatter time curve. Clock spends left / togo, a fixed share of what is left,
+    so it front-loads: in round D it spent ~5-6 s a move at moves 9-19 (no losing error there) and ~1.1-2.4 s at moves
+    25-70, where the losing errors are (median move 40). v3 spreads (left - reserve) over the moves left to a horizon:
+    t3 = (left - res) / max(kmin, horizon - fullmove) + 0.8 x inc; the move's time is (1 - blend) x Clock's + blend x
+    t3, at most 0.25 x left, minus Clock's 0.15 s margin. blend 0 = Clock exactly."""
+
+    def __init__(self, default_budget, horizon=65, res=8.0, kmin=12, blend=1.0, **kw):
+        super().__init__(default_budget, **kw)
+        self.horizon, self.res, self.kmin, self.blend = horizon, res, kmin, blend
+
+    def budget(self, cmd, board):
+        f = {cmd[i]: cmd[i + 1] for i in range(1, len(cmd) - 1) if cmd[i] in
+             ("wtime", "btime", "winc", "binc", "movetime", "movestogo")}
+        if "movetime" in f or "wtime" not in f or "movestogo" in f:
+            return super().budget(cmd, board)
+        us = "w" if board.turn == chess.WHITE else "b"
+        left, inc = int(f[us + "time"]) / 1000.0, int(f.get(us + "inc", 0)) / 1000.0
+        self.left = left                       # read by ext_cap in uci_loop
+        t1 = left / max(self.togo, 1) + 0.8 * inc
+        t3 = max(0.0, left - self.res) / max(self.kmin, self.horizon - board.fullmove_number) + 0.8 * inc
+        t = min((1.0 - self.blend) * t1 + self.blend * t3, 0.25 * left)
+        t = max(0.05, t - 0.15)
+        if self.rate is None:
+            return (self.default if t > 3.0 else max(1, int(self.default * t / 3.0))), t
+        return int(max(self.lo, min(self.hi, self.rate * t))), t
+
+
 class Clock2:
     """Clock v2 (opt-in, uci_loop --clock v2): a timed move stops on time only. The visit budget is unlimited, so there
     is no speed estimate (Clock charges the budget, not the visits done, so its rate creeps up), no 100k ceiling and no
@@ -331,17 +360,27 @@ def uci_loop(eng, a, name):
     # max_budget (default 100000): the clock's budget ceiling. The clock charges the budget, not the visits done, so
     # its speed estimate creeps up and the cap ends long searches early
     clock = Clock(a.sims, max_budget=getattr(a, "max_budget", 100000), togo=getattr(a, "togo", 30))
+    if getattr(a, "clock", "v1") == "v3":       # V10 T1: Clock with a flatter time curve
+        clock = Clock3(a.sims, horizon=a.clock_h, res=a.clock_res, kmin=a.clock_kmin, blend=a.clock_blend,
+                       max_budget=getattr(a, "max_budget", 100000), togo=getattr(a, "togo", 30))
     if getattr(a, "clock", "v1") == "v2":       # stop on time only
         clock = Clock2(a.sims, df=a.clock_df, incf=a.clock_incf, togo=getattr(a, "togo", 20), cap=a.clock_cap,
                        boost=a.clock_boost, b0=a.clock_b0, b1=a.clock_b1, margin=a.clock_margin)
     board = chess.Board()
     warmed = False
-    # opponent think time (opt-in --opp-think T, 0 = off): the opponent's time on its last move, read from
+    # opponent think time (2026-11-06, opt-in --opp-think T, 0 = off): the opponent's time on its last move, read from
     # the clocks in each go (its clock then + its increment - its clock now). When it is >= T x the median of its
     # previous (up to 10) moves, this move gets (1 + --opp-mult) x its time, never more than a fifth of our clock: a
     # long think by the opponent is evidence from outside our net that the position is critical
     opp_t = getattr(a, "opp_think", 0.0)
     opp = {"left": None, "ply": None, "times": []}
+    # conversion clock (2026-11-11, opt-in --conv-time M, 0 = off): when the value we reported on our previous move of
+    # this game was >= --conv-time-q, this move gets (1 + M) x its time, never more than a fifth of our clock; the
+    # clock's proportional rule takes the extra back from later moves. Aim: the TCEC bench showed our plus positions
+    # leak away over ~40-80 plies while SF's grow, and double time was the one lever that ever cleared noise on
+    # skewed sides; this spends it only where we are ahead
+    conv_m, conv_q = getattr(a, "conv_time", 0.0), getattr(a, "conv_time_q", 0.2)
+    conv = {"ply": None, "v": None, "n": 0}
     for line in sys.stdin:
         cmd = line.strip().split()
         if not cmd:
@@ -358,6 +397,7 @@ def uci_loop(eng, a, name):
         elif cmd[0] == "ucinewgame":
             board = chess.Board()
             opp = {"left": None, "ply": None, "times": []}
+            conv = {"ply": None, "v": None, "n": 0}
             if hasattr(eng, "_last"):
                 eng._last = None                  # MARS-T tree reuse never spans games
             if hasattr(eng, "_def_last"):
@@ -390,13 +430,21 @@ def uci_loop(eng, a, name):
                         t2 = min((1.0 + a.opp_mult) * tmove, 0.2 * getattr(clock, "left", tmove))
                         if t2 > tmove:              # clock v2's budget is unlimited (10 ** 9): only its time grows
                             budget, tmove = (int(budget * t2 / tmove) if budget < 10 ** 9 else budget), t2
+            conv_on = False
+            if conv_m and a.timed and tmove is not None:
+                if conv["ply"] == board.ply() - 2 and conv["v"] is not None and conv["v"] >= conv_q and tmove >= 0.25:
+                    t2 = min((1.0 + conv_m) * tmove, 0.2 * getattr(clock, "left", tmove))
+                    if t2 > tmove:              # clock v2's budget is unlimited (10 ** 9): only its time grows
+                        budget, tmove = (int(budget * t2 / tmove) if budget < 10 ** 9 else budget), t2
+                        conv_on = True
+                        conv["n"] += 1
             if a.timed and tmove is not None and tmove < 0.25:
                 best, info = eng.quick(board)       # root grounding alone would overrun
             else:
                 ext_on = bool(getattr(a, "ext", 0.0) or getattr(a, "ext_dis", 0.0) or getattr(a, "ext_drop", 0.0)
                               or getattr(a, "ext_worse", 0.0))
                 def_m = getattr(eng, "def_mult", 0.0) if getattr(a, "defend", 0.0) else 0.0
-                sh_m = getattr(eng, "shell_mult", 0.0) if getattr(a, "shell", 0.0) else 0.0   # the reply shell
+                sh_m = getattr(eng, "shell_mult", 0.0) if getattr(a, "shell", 0.0) else 0.0   # V10 A1 (2026-11-07)
                 if (ext_on or def_m or sh_m) and a.timed and tmove:
                     # an extended search ends by (1 + ext_mult) x this move's time (defence: def_mult; shell:
                     # shell_mult), and never past a fifth of what is left on the clock
@@ -407,6 +455,10 @@ def uci_loop(eng, a, name):
             if a.timed:
                 clock.update(budget + info.get("ext_sims", 0), time.time() - t0)
             v = info.get("value", 0.0)
+            if conv_m:
+                conv["ply"], conv["v"] = board.ply(), (v if "value" in info else None)
+                if conv_on:
+                    print(f"info string conv_time on ({conv['n']} moves this game)", flush=True)
             cp = int(round(400 * math.log10(max(1e-4, 1 + v) / max(1e-4, 1 - v))))
             # depth 0 engines (the tree searches) report their tree size in thousands of nodes as
             # the depth, so match PGNs show it per move (time parity, pool-overflow checks)

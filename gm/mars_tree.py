@@ -536,6 +536,10 @@ class MarsTreeRS(MarsTree):
     # smart (v1 loop only): stop once the move is decided (_decided); 0 = off,
     # else the factor the remaining visits are divided by (Lc0's smart pruning factor, 1.33)
     smart = 0.0
+    # opt-in smart-stop guards (all off by default = bit-identical):
+    #   smart_min_frac > 0: require elapsed >= smart_min_frac * (deadline - t_start) and no #2 Q disagreement
+    #   smart_q_lo / smart_q_hi: disallow smart-stop when root Q < smart_q_lo (defending) or > smart_q_hi (converting)
+    smart_min_frac, smart_q_lo, smart_q_hi = 0.0, -2.0, 2.0
     # ext (v1 loop only; 0 = off): time extension on an unstable root. The root Q (most-visited move) is noted
     # after a quarter of this search's budget; at the budget (or the deadline), if it has moved by more than ext,
     # the search goes on for ext_mult x the budget more, the deadline stretched by the same factor and capped by
@@ -880,11 +884,13 @@ class MarsTreeRS(MarsTree):
             tree = gmcore.Tree(board.fen(), history_fens(board))
             rc = np.asarray(tree.root_legal(), np.int64)
             rk = np.frombuffer(tree.root_key(), np.uint8).reshape(1, 35)
+            self._cur_tree, self._cur_ids = tree, [0]
             pr, qv, _, sl = self._anchor_rs(rk, rc, np.array([len(rc)]), np.array([board.is_check()], np.uint8))
             tree.expand_root(pr.tolist(), qv.tolist(), int(sl[0]))
         self._v4_tree(tree)
         budget = self._reuse_budget(tree, budget)
         self.last_tree = tree
+        self._cur_tree = tree
         done = 0
         stopped = False
         t_start = time.time()
@@ -926,7 +932,13 @@ class MarsTreeRS(MarsTree):
                         if self.drift_diag and res is not None and self._last_drift is not None:
                             self.node_drift.update(zip(ids[li].tolist(), self._last_drift.tolist()))
                     if res is None:                 # an anchor, or the state pool is full
+                        self._cur_ids = ids[li].tolist()
                         res = self._anchor_rs(keys[li], codes[ent], counts[li], chk[li])
+                        uw = getattr(self, "_uw_cur", None)     # V10 U1 (PuctRS --uw): these leaves' backup weights
+                        if uw is not None:
+                            self._uw_cur = None
+                            assert len(uw) == len(li), (len(uw), len(li))
+                            tree.set_leaf_uw(ids[li].tolist(), uw.tolist())
                     pr, qv, vv, sl = res
                     prior[ent], q0[ent], vals[li], slots[li] = pr, qv, vv, sl
                 t2 = time.perf_counter()
@@ -1029,15 +1041,36 @@ class MarsTreeRS(MarsTree):
         """Early stop (smart): the most visited root move leads the
         second by more visits than the rest of this search could add (at this search's own node
         rate, to the deadline or the budget, divided by smart), so more search cannot change the
-        move; the clock banks the time for later moves."""
+        move; the clock banks the time for later moves.
+        Opt-in guards (smart_min_frac / smart_q_lo / smart_q_hi; all off by default = bit-identical)."""
         now = time.time()
-        rate = done / max(now - t_start, 1e-6)
-        left = min(rate * max(deadline - now, 0.0), budget - done) / self.smart
-        nv = np.asarray(tree.root_stats()[1], np.float64)
+        guarded = self.smart_min_frac > 0.0 or self.smart_q_lo > -1.5 or self.smart_q_hi < 1.5
+        if guarded and getattr(self, "proven", False):
+            bs = tree.root_bounds()[0]
+            bs = np.frombuffer(bs, np.uint8) if isinstance(bs, (bytes, bytearray)) else np.asarray(bs, np.uint8)
+            if (bs == 2).any():
+                return True
+        if self.smart_min_frac > 0.0 and (now - t_start) < self.smart_min_frac * max(deadline - t_start, 0.0):
+            return False
+        _, nv_raw, wv_raw = tree.root_stats()
+        nv = np.asarray(nv_raw, np.float64)
         if len(nv) < 2:
             return True
+        if guarded:
+            idx2 = np.argpartition(nv, -2)[-2:]
+            top_i, sec_i = (int(idx2[1]), int(idx2[0])) if nv[idx2[1]] >= nv[idx2[0]] else (int(idx2[0]), int(idx2[1]))
+            wv = np.asarray(wv_raw, np.float64)
+            q_top = float(wv[top_i] / max(nv[top_i], 1e-9))
+            if q_top < self.smart_q_lo or q_top > self.smart_q_hi:
+                return False
+            if self.smart_min_frac > 0.0 and nv[sec_i] >= 16.0:
+                q_sec = float(wv[sec_i] / max(nv[sec_i], 1e-9))
+                if q_sec > q_top + 0.03:
+                    return False
+        rate = done / max(now - t_start, 1e-6)
+        left = min(rate * max(deadline - now, 0.0), budget - done) / self.smart
         a, b = np.partition(nv, -2)[-2:]
-        return b - a > left
+        return bool(b - a > left)
 
 
     # v3 loop. Evaluations of queued nodes (deferred leaves 'leaf', hot re-anchors 're', verification
@@ -1127,6 +1160,11 @@ class MarsTreeRS(MarsTree):
                         ent = np.isin(lane, li)
                         t0 = time.time()
                         prior[ent], q0[ent], vals[li], slots[li] = self._anchor_rs(keys[li], codes[ent], counts[li], chk[li])
+                        uw = getattr(self, "_uw_cur", None)     # V10 U1 (PuctRS --uw): these leaves' backup weights
+                        if uw is not None:
+                            self._uw_cur = None
+                            assert len(uw) == len(li), (len(uw), len(li))
+                            tree.set_leaf_uw(ids[li].tolist(), uw.tolist())
                         self._st["t_anc"] = self._st.get("t_anc", 0) + time.time() - t0
                         self._st["sync"] += len(li)
                 now_ = ~later

@@ -9,11 +9,104 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use shakmaty::{Chess, EnPassantMode, Position};
+use shakmaty::{Chess, EnPassantMode, Position, Square};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Rust-resident NN evaluation cache keyed by (35-byte board_key, 1-byte rep), storing
+/// raw (priors, value) from the evaluator. FIFO eviction at 0.9 * cap mirrors puct_rs.py.
+#[pyclass]
+pub struct NnCache {
+    cap: usize,
+    entries: HashMap<[u8; 36], (Vec<f32>, f32)>,
+    order: VecDeque<[u8; 36]>,
+}
+
+impl NnCache {
+    fn insert_one(&mut self, k: [u8; 36], pr: Vec<f32>, val: f32) {
+        if !self.entries.contains_key(&k) {
+            self.order.push_back(k);
+        }
+        self.entries.insert(k, (pr, val));
+    }
+
+    fn trim(&mut self) {
+        if self.cap == 0 || self.entries.len() <= self.cap {
+            return;
+        }
+        let target = ((self.cap as f64) * 0.9) as usize;
+        while self.entries.len() > target {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[pymethods]
+impl NnCache {
+    #[new]
+    fn new(cap: usize) -> Self {
+        NnCache {
+            cap,
+            entries: HashMap::with_capacity(cap.min(65536)),
+            order: VecDeque::with_capacity(cap.min(65536)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn put_one(&mut self, key35: &[u8], rep: u8, pr_b: &[u8], val: f32) -> PyResult<()> {
+        if key35.len() != 35 || pr_b.len() % 4 != 0 {
+            return Err(PyValueError::new_err("put_one: bad key35 or pr_b length"));
+        }
+        let mut k = [0u8; 36];
+        k[..35].copy_from_slice(key35);
+        k[35] = rep;
+        let pr: Vec<f32> = pr_b
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        self.insert_one(k, pr, val);
+        self.trim();
+        Ok(())
+    }
+
+    fn get_one<'py>(&self, py: Python<'py>, key35: &[u8], rep: u8) -> PyResult<Option<(Bound<'py, PyBytes>, f32)>> {
+        if key35.len() != 35 {
+            return Err(PyValueError::new_err("get_one: key35 must be 35 bytes"));
+        }
+        let mut k = [0u8; 36];
+        k[..35].copy_from_slice(key35);
+        k[35] = rep;
+        if let Some((pr, val)) = self.entries.get(&k) {
+            let mut b = Vec::with_capacity(pr.len() * 4);
+            for &x in pr {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            Ok(Some((PyBytes::new(py, &b), *val)))
+        } else {
+            Ok(None)
+        }
+    }
+}
 
 use shakmaty_syzygy::Wdl;
 
-use crate::{board_key, decode, hash, move_code, parse, tb};
+use crate::{
+    board_key, decode, hash, move_code, parse,
+    prover::{ProofJob, ProverPool},
+    tac_scout::{ScoutJob, TacScoutPool},
+    tb,
+};
 
 const NONE: u32 = u32::MAX;
 const T_NONE: u8 = 0;
@@ -24,6 +117,13 @@ const T_MATED: u8 = 2;
 const T_TBWIN: u8 = 3;
 const T_TBLOSS: u8 = 4;
 const T_TBDRAW: u8 = 5;
+
+// Proven minimax bounds (set_proven / MCTS-Solver / StickyEndgames), node side-to-move POV.
+// Only path-independent terminals (mate, stalemate, insufficient material, Syzygy TB) propagate.
+const B_NONE: u8 = 0;
+const B_WIN: u8 = 1;
+const B_LOSS: u8 = 2;
+const B_DRAW: u8 = 3;
 
 /// Exact value of a terminal node for its side to move.
 fn term_value(t: u8) -> f32 {
@@ -53,6 +153,8 @@ struct Node {
     vcount: f32,      // backups that carried this node's own value (its first visit, batch
                       // duplicates, terminal revisits): what recompute() needs to rebuild sums
     zcount: f32,      // backups through this leaf that carried 0 (never expected; kept exact)
+    qcount: f32,      // D2 (set_defer): first visits backed up with the parent's Q head value of the move, unevaluated
+    qsum: f32,        // their total value, for the side to move here (recompute / sums rebuild them exactly)
     rescored: bool,   // a world-model node re-evaluated by the evaluator (reanchor)
     nsum: f32,
     edge_start: u32,
@@ -65,6 +167,14 @@ struct Node {
     corr: f32,
     gd: f32,
     gk: u16,
+    uw: f32,          // V10 U1 (set_uw / set_leaf_uw): this node's own backup weight (1 = off)
+    bound: u8,        // V11 MCTS-Solver: exact path-independent bound (B_NONE/WIN/LOSS/DRAW, node POV)
+    proven_ply: u16,  // plies to proven terminal (shortest win / longest loss delay)
+    // V11 MCGS (Layered DAG, opt-in set_mcgs): shared node aggregate stats (side-to-move POV) & extra parents
+    n_tot: f32,
+    w_tot: f32,
+    ws_tot: f32,
+    parents: Vec<u32>,
 }
 
 struct Edge {
@@ -76,13 +186,17 @@ struct Edge {
     ws: f32,          // weight sum of its backups: n unless set_weights (weighted Q = w / ws)
     w2: f32,          // weighted sum of squared backed-up values (root LCB); no virtual terms
     child: u32,
+    // V11 MCGS: in-flight virtual loss on this edge (0 between batches) & path-rep flag
+    vl_n: f32,
+    vl_w: f32,
+    path_rep: bool,
 }
 
 struct Sel {
     path: Vec<(u32, u32, f32)>, // (parent node, edge, the virtual value the selection put on the
                                 // edge: -1 as a loss, or the edge's mean under vmean)
     leaf: u32,
-    kind: u8,              // 0 evaluate, 1 duplicate of a leaf in this batch, 2 terminal
+    kind: u8,              // 0 evaluate, 1 duplicate in batch, 2 terminal, 3 Q-only (defer), 4 MCGS path-rep draw, 5 MCGS TT-hit Q
 }
 
 #[pyclass]
@@ -90,6 +204,7 @@ pub struct Tree {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     root_hist: Vec<u64>,
+    root_hist_keys: Vec<[u8; 35]>, // board keys matching root_hist (oldest first), for leaf_hist()
     batch: Vec<Sel>,
     // selections whose leaf waits for a deferred evaluator call (their virtual loss stays on
     // the path until resolve() backs them up with the leaf's value)
@@ -129,6 +244,43 @@ pub struct Tree {
     // defender-pessimistic selection (set_pess; 0 = off, V10 A2): at the root side's nodes (even depth) a visited
     // move's Q becomes (1 - pess) q + pess (-m), m = the opponent's best visited reply Q at the child
     pess: f32,
+    // V10 U1 (2026-11-16; off = false, bit for bit): each node's value is backed up with its own weight uw
+    // (set_leaf_uw before its expansion), through the weighted path set_weights uses (Q = w / ws, visits unweighted)
+    uw_on: bool,
+    // D2 deferred child evaluation (set_defer; delta < 0 = off, V10 Track D, 2026-11-11): a never-visited child at
+    // depth >= defer_depth whose move is quiet (no capture, no promotion, not giving check) and whose Q head value is
+    // more than delta below the best Q head value at its parent gets its first visit backed up at once with that
+    // value, with no evaluation; its second visit evaluates it. Those selections do not count toward select(n)'s n,
+    // at most defer_cap x n of them a call (so each GPU batch stays full). qonly counts them.
+    defer_delta: f32,
+    defer_depth: u16,
+    defer_cap: f32,
+    qonly: u64,
+    // 50-move damping (set_r50; 0 = off, 2026-11-11, Stockfish's v -= v x rule50 / K): at expansion a node's value is
+    // multiplied by max(0, 1 - h / K), h = its plies since the last capture or pawn move, and each move's Q head value
+    // by the same factor at the child's h (0 after a capture or pawn move, else h + 1). Static shuffling then drifts
+    // toward a draw for both sides: the side ahead is pushed to make progress, the side behind to keep the position
+    r50_k: f32,
+    // V11 MCTS-Solver (set_proven; false = off, bit-identical): propagate path-independent exact bounds
+    proven_on: bool,
+    // V11 Layered-DAG MCGS (set_mcgs; false = off, bit-identical): transposition sharing keyed on (hash, depth, halfmoves)
+    mcgs_on: bool,
+    mcgs_hits: u64,
+    mcgs_qhits: u64,
+    tt: HashMap<(u64, u16, u8), u32>,
+    // V11 fast Rust-cached synchronous path (opt-in select_cached / expand_cached)
+    cached_batch: Vec<(u32, [u8; 36])>,
+    miss_batch: Vec<(u32, [u8; 36])>,
+    // V12 System 1A/1B opt-in async df-pn prover & TacScout tracking (empty when off = bit-identical)
+    prover_queued: HashSet<u32>,
+    scout_queued: HashSet<u32>,
+    scout_boosted: HashSet<(u32, u16)>,
+}
+
+fn step_irrev(p: &Chess, c: &Chess) -> bool {
+    c.halfmoves() == 0
+        || p.ep_square(EnPassantMode::Legal).is_some()
+        || p.castles().castling_rights() != c.castles().castling_rights()
 }
 
 fn new_node(pos: Chess, parent: u32, depth: u16, since_irrev: u32) -> Node {
@@ -137,9 +289,10 @@ fn new_node(pos: Chess, parent: u32, depth: u16, since_irrev: u32) -> Node {
     let check = pos.is_check();
     Node {
         pos, hash: h, key, since_irrev, parent, edge_in: NONE, depth, ply: 0, slot: -1, anchor: false,
-        expanded: false, pending: false, terminal: T_NONE, rep: false, value: 0.0, vcount: 0.0, zcount: 0.0, rescored: false, nsum: 0.0,
+        expanded: false, pending: false, terminal: T_NONE, rep: false, value: 0.0, vcount: 0.0, zcount: 0.0, qcount: 0.0, qsum: 0.0, rescored: false, nsum: 0.0,
         edge_start: 0, edge_len: 0, legal: Vec::new(), check,
-        corr: 0.0, gd: 0.0, gk: 0,
+        corr: 0.0, gd: 0.0, gk: 0, uw: 1.0, bound: B_NONE, proven_ply: 0,
+        n_tot: 0.0, w_tot: 0.0, ws_tot: 0.0, parents: Vec::new(),
     }
 }
 
@@ -181,15 +334,26 @@ impl Tree {
     }
 
     /// A repetition draw that is no longer one (reroot) becomes a plain unvisited leaf.
-    /// Each of its backups carried 0, so only the visit counts and weight sums above it change.
+    /// Removes its visits, weight sums, and (when contempt != 0) backed-up draw values above it.
     fn undraw(&mut self, id: u32) {
-        let c = self.nodes[id as usize].vcount + self.nodes[id as usize].zcount;
-        let dws = c * self.wt(id);              // before the terminal flag goes: wt() reads it
+        let vc = self.nodes[id as usize].vcount;
+        let c = vc + self.nodes[id as usize].zcount;
+        let wt = self.wt(id);                    // before the terminal flag goes: wt() reads it
+        let dws = c * wt;
+        let v = self.tv(&self.nodes[id as usize]);
+        // backup() flipped sign once per ply starting at parent edge: parent received -(vc * wt * v)
+        let mut dw = if vc > 0.0 && v != 0.0 { -(vc as f64) * (wt as f64) * (v as f64) } else { 0.0 };
+        let dw2 = if vc > 0.0 && v != 0.0 { vc * wt * v * v } else { 0.0 };
         let mut cur = id;
         while self.nodes[cur as usize].edge_in != NONE {
             let e = self.nodes[cur as usize].edge_in as usize;
             self.edges[e].n -= c;
             self.edges[e].ws -= dws;
+            if dw != 0.0 {
+                self.edges[e].w = (self.edges[e].w as f64 - dw) as f32;
+                self.edges[e].w2 = (self.edges[e].w2 - dw2).max(0.0);
+                dw = -dw;
+            }
             cur = self.nodes[cur as usize].parent;
             self.nodes[cur as usize].nsum -= c;
         }
@@ -199,6 +363,112 @@ impl Tree {
         n.vcount = 0.0;
         n.zcount = 0.0;
         self.rep_undrawn += 1;
+    }
+
+    /// Exact path-specific repetition check for Layered-DAG MCGS along the active selection path.
+    fn repeated_along_path(&self, path: &[(u32, u32, f32)], h: u64, since_irrev: u32) -> bool {
+        let mut k = since_irrev;
+        let mut seen = 0usize;
+        for &(nid, _, _) in path.iter().rev() {
+            if k == 0 {
+                return seen >= 2;
+            }
+            if self.nodes[nid as usize].hash == h {
+                if self.rep_rule != 2 || nid != 0 {
+                    return true;
+                }
+                seen += 1;
+            }
+            k -= 1;
+        }
+        if k > 0 {
+            let back = k as usize;
+            let n = self.root_hist.len();
+            let past = &self.root_hist[n.saturating_sub(back)..];
+            if self.rep_rule == 0 {
+                return past.contains(&h);
+            }
+            seen += past.iter().filter(|&&x| x == h).count();
+        }
+        seen >= 2
+    }
+
+    /// Propagate path-independent exact bounds (MCTS-Solver / StickyEndgames) upward from `start`.
+    /// Supports both trees and multi-parent Layered-DAG MCGS (guaranteed acyclic since depth strictly decreases).
+    fn propagate_bound(&mut self, start: u32) {
+        let mut stack = vec![start];
+        while let Some(cur) = stack.pop() {
+            if cur == NONE {
+                continue;
+            }
+            let (es, el, expanded, old_b, old_p, par) = {
+                let n = &self.nodes[cur as usize];
+                (n.edge_start, n.edge_len, n.expanded, n.bound, n.proven_ply, n.parent)
+            };
+            if !expanded || el == 0 {
+                continue;
+            }
+            let mut min_loss_ply = u16::MAX;
+            let mut all_proven = true;
+            let mut any_draw = false;
+            let mut max_win_ply = 0u16;
+            let mut max_draw_ply = 0u16;
+            for e in es..es + el {
+                let c = self.edges[e as usize].child;
+                if c == NONE {
+                    all_proven = false;
+                    continue;
+                }
+                let cn = &self.nodes[c as usize];
+                match cn.bound {
+                    B_LOSS => {
+                        if cn.proven_ply < min_loss_ply {
+                            min_loss_ply = cn.proven_ply;
+                        }
+                    }
+                    B_WIN => {
+                        if cn.proven_ply > max_win_ply {
+                            max_win_ply = cn.proven_ply;
+                        }
+                    }
+                    B_DRAW => {
+                        any_draw = true;
+                        if cn.proven_ply > max_draw_ply {
+                            max_draw_ply = cn.proven_ply;
+                        }
+                    }
+                    _ => {
+                        all_proven = false;
+                    }
+                }
+            }
+            let (nb, np) = if min_loss_ply < u16::MAX {
+                (B_WIN, min_loss_ply.saturating_add(1))
+            } else if all_proven && !any_draw {
+                (B_LOSS, max_win_ply.saturating_add(1))
+            } else if all_proven && any_draw {
+                (B_DRAW, max_draw_ply.saturating_add(1))
+            } else {
+                (B_NONE, 0)
+            };
+            if nb == old_b && np == old_p {
+                continue;
+            }
+            let n = &mut self.nodes[cur as usize];
+            n.bound = nb;
+            n.proven_ply = np;
+            if par != NONE {
+                stack.push(par);
+            }
+            if !n.parents.is_empty() {
+                let extras = n.parents.clone();
+                for ep in extras {
+                    if ep != NONE && ep != par {
+                        stack.push(ep);
+                    }
+                }
+            }
+        }
     }
 
     fn child(&mut self, parent: u32, edge: u32, code: u16) -> u32 {
@@ -212,22 +482,64 @@ impl Tree {
         let irrev = zeroing || had_ep || pos.castles().castling_rights() != rights;
         let since = if irrev { 0 } else { p.since_irrev + 1 };
         let depth = p.depth + 1;
+        if self.mcgs_on {
+            let h = hash(&pos);
+            let hm = pos.halfmoves().min(255) as u8;
+            if let Some(&existing) = self.tt.get(&(h, depth, hm)) {
+                self.mcgs_hits += 1;
+                let en = &mut self.nodes[existing as usize];
+                if en.parent != parent && !en.parents.contains(&parent) {
+                    en.parents.push(parent);
+                }
+                let has_b = en.bound != B_NONE;
+                if self.proven_on && has_b {
+                    self.edges[edge as usize].child = existing;
+                    self.propagate_bound(parent);
+                }
+                return existing;
+            }
+        }
         let mut node = new_node(pos, parent, depth, since);
         node.edge_in = edge;
         let legal = node.pos.legal_moves();
         if legal.is_empty() {
-            node.terminal = if node.check { T_MATED } else { T_DRAW };
-        } else if node.pos.is_insufficient_material() || node.pos.halfmoves() >= 100 {
+            if node.check {
+                node.terminal = T_MATED;
+                node.bound = B_LOSS;
+            } else {
+                node.terminal = T_DRAW;
+                node.bound = B_DRAW;
+            }
+        } else if node.pos.is_insufficient_material() {
+            node.terminal = T_DRAW;
+            node.bound = B_DRAW;
+        } else if node.pos.halfmoves() >= 100 {
             node.terminal = T_DRAW;
         }
         if node.terminal == T_NONE {
             node.terminal = self.tb_probe(&node.pos);
+            match node.terminal {
+                T_TBWIN => node.bound = B_WIN,
+                T_TBLOSS => node.bound = B_LOSS,
+                T_TBDRAW => node.bound = B_DRAW,
+                _ => {}
+            }
         }
+        let has_bound = node.bound != B_NONE;
+        let h = node.hash;
+        let hm = node.pos.halfmoves().min(255) as u8;
         let id = self.nodes.len() as u32;
         self.nodes.push(node);
-        if self.nodes[id as usize].terminal == T_NONE && self.repeated(id) {
+        if !self.mcgs_on && self.nodes[id as usize].terminal == T_NONE && self.repeated(id) {
             self.nodes[id as usize].terminal = T_DRAW;
             self.nodes[id as usize].rep = true;
+        }
+        if self.mcgs_on && self.nodes[id as usize].terminal == T_NONE {
+            self.tt.insert((h, depth, hm), id);
+        }
+        if self.proven_on && has_bound {
+            self.edges[edge as usize].child = id;
+            self.propagate_bound(parent);
         }
         id
     }
@@ -262,16 +574,16 @@ impl Tree {
             let ed = &self.edges[e as usize];
             if ed.child != NONE {
                 let c = &self.nodes[ed.child as usize];
-                if c.vcount > 0.0 || c.zcount > 0.0 || c.nsum > 0.0 {
+                if c.vcount > 0.0 || c.zcount > 0.0 || c.nsum > 0.0 || c.qcount > 0.0 {
                     vp += ed.prior;
                 }
             }
             sw += ed.w;
-            sn += if self.wtab.is_empty() { ed.n } else { ed.ws };
+            sn += if self.wtd() { ed.ws } else { ed.n };
         }
         let q = if n.edge_in != NONE {
             let ed = &self.edges[n.edge_in as usize];
-            let den = if self.wtab.is_empty() { ed.n } else { ed.ws };
+            let den = if self.wtd() { ed.ws } else { ed.n };
             if den > 0.0 { -ed.w / den } else { n.value }
         } else if sn > 0.0 {
             sw / sn
@@ -292,16 +604,59 @@ impl Tree {
         let mut best_s = f32::NEG_INFINITY;
         // set_pess (off: the edges' Q, bit for bit)
         let pz = self.pess > 0.0 && n.depth % 2 == 0;
+        let draw_val = if self.contempt != 0.0 {
+            if n.depth % 2 == 0 { -self.contempt } else { self.contempt }
+        } else {
+            0.0
+        };
         for e in n.edge_start..n.edge_start + n.edge_len {
             let ed = &self.edges[e as usize];
-            let den = if self.wtab.is_empty() { ed.n } else { ed.ws };
-            let mut q = if den > 0.0 { ed.w / den } else { fq.unwrap_or(ed.q0) };
-            if pz && den > 0.0 {
-                if let Some(m) = self.best_reply(ed.child) {
-                    q = (1.0 - self.pess) * q + self.pess * (-m);
+            let s = if self.proven_on && ed.child != NONE {
+                let cn = &self.nodes[ed.child as usize];
+                match cn.bound {
+                    B_LOSS => 100.0 - 1e-4 * (cn.proven_ply as f32),
+                    B_WIN => -100.0 + 1e-4 * (cn.proven_ply as f32),
+                    B_DRAW => draw_val,
+                    _ => {
+                        let den = if self.wtd() { ed.ws } else { ed.n };
+                        let mut q = if self.mcgs_on && !ed.path_rep && ed.n > 0.0 && cn.expanded && cn.ws_tot > 0.0 {
+                            (-cn.w_tot + ed.vl_w) / (cn.ws_tot + ed.vl_n)
+                        } else if den > 0.0 {
+                            ed.w / den
+                        } else {
+                            fq.unwrap_or(ed.q0)
+                        };
+                        if pz && den > 0.0 {
+                            if let Some(m) = self.best_reply(ed.child) {
+                                q = (1.0 - self.pess) * q + self.pess * (-m);
+                            }
+                        }
+                        q + c * ed.prior * sq / (1.0 + ed.n)
+                    }
                 }
-            }
-            let s = q + c * ed.prior * sq / (1.0 + ed.n);
+            } else {
+                let den = if self.wtd() { ed.ws } else { ed.n };
+                let mut q = if self.mcgs_on && ed.child != NONE && !ed.path_rep && ed.n > 0.0 {
+                    let cn = &self.nodes[ed.child as usize];
+                    if cn.expanded && cn.ws_tot > 0.0 {
+                        (-cn.w_tot + ed.vl_w) / (cn.ws_tot + ed.vl_n)
+                    } else if den > 0.0 {
+                        ed.w / den
+                    } else {
+                        fq.unwrap_or(ed.q0)
+                    }
+                } else if den > 0.0 {
+                    ed.w / den
+                } else {
+                    fq.unwrap_or(ed.q0)
+                };
+                if pz && den > 0.0 {
+                    if let Some(m) = self.best_reply(ed.child) {
+                        q = (1.0 - self.pess) * q + self.pess * (-m);
+                    }
+                }
+                q + c * ed.prior * sq / (1.0 + ed.n)
+            };
             if s > best_s {
                 best_s = s;
                 best = e;
@@ -323,7 +678,7 @@ impl Tree {
         let mut m = f32::NEG_INFINITY;
         for e in cn.edge_start..cn.edge_start + cn.edge_len {
             let ed = &self.edges[e as usize];
-            let den = if self.wtab.is_empty() { ed.n } else { ed.ws };
+            let den = if self.wtd() { ed.ws } else { ed.n };
             if ed.n >= 1.0 && den > 0.0 {
                 let q = ed.w / den;
                 if q > m {
@@ -334,14 +689,56 @@ impl Tree {
         if m > f32::NEG_INFINITY { Some(m) } else { None }
     }
 
+    /// set_r50: the damping factor of a position's own value and of each move's Q head value (at the child's 50-move
+    /// count: 0 after a pawn move or a capture, else h + 1).
+    fn r50_factors(&self, pos: &Chess, codes: &[u16]) -> (f32, Vec<f32>) {
+        let h = pos.halfmoves() as f32;
+        let theirs = pos.board().by_color(!pos.turn());
+        let pawns = pos.board().pawns();
+        let k = self.r50_k;
+        let f = |x: f32| (1.0 - x / k).max(0.0);
+        let fq = codes.iter().map(|&code| {
+            let from = Square::new((code & 63) as u32);
+            let to = Square::new(((code >> 6) & 63) as u32);
+            // zeroing: a pawn move (en passant included) or a capture (Chess960 castling names our own rook)
+            if pawns.contains(from) || theirs.contains(to) { 1.0 } else { f(h + 1.0) }
+        }).collect();
+        (f(h), fq)
+    }
+
+    /// set_defer: may the child behind edge e of node be visited first without an evaluation? Its move is quiet (no
+    /// capture or promotion; check is tested on the child by the caller) and its Q head value is more than defer_delta
+    /// below the best one at node.
+    fn defer_ok(&self, node: u32, e: u32) -> bool {
+        let n = &self.nodes[node as usize];
+        let ed = &self.edges[e as usize];
+        let mut qb = f32::NEG_INFINITY;
+        for k in n.edge_start..n.edge_start + n.edge_len {
+            qb = qb.max(self.edges[k as usize].q0);
+        }
+        if !(ed.q0 < qb - self.defer_delta) {
+            return false;
+        }
+        match decode(&n.pos, ed.code) {
+            Some(m) => !(m.is_capture() || m.is_promotion()),
+            None => false,
+        }
+    }
+
     /// Backup weight of a node's value: 1 without set_weights; else wtab[0] for anchors and
     /// terminal nodes, wtab[min(ply, last)] for a world-model node ply steps from its anchor.
     fn wt(&self, id: u32) -> f32 {
-        if self.wtab.is_empty() {
-            return 1.0;
-        }
         let n = &self.nodes[id as usize];
-        if n.anchor || n.terminal != T_NONE { self.wtab[0] } else { self.wtab[(n.ply as usize).min(self.wtab.len() - 1)] }
+        let u = if self.uw_on { n.uw } else { 1.0 };
+        if self.wtab.is_empty() {
+            return u;
+        }
+        u * (if n.anchor || n.terminal != T_NONE { self.wtab[0] } else { self.wtab[(n.ply as usize).min(self.wtab.len() - 1)] })
+    }
+
+    /// Backups carry weights (set_weights or set_uw): Q = w / ws instead of w / n.
+    fn wtd(&self) -> bool {
+        !self.wtab.is_empty() || self.uw_on
     }
 }
 
@@ -354,16 +751,24 @@ impl Tree {
     fn new(fen: &str, hist: Option<Vec<String>>) -> PyResult<Self> {
         let pos = parse(fen)?;
         let mut root_hist = Vec::new();
+        let mut root_hist_keys = Vec::new();
         for f in hist.unwrap_or_default() {
-            root_hist.push(hash(&parse(&f)?));
+            let hp = parse(&f)?;
+            root_hist.push(hash(&hp));
+            root_hist_keys.push(board_key(&hp));
         }
         let mut root = new_node(pos, NONE, 0, root_hist.len() as u32);
         root.legal = root.pos.legal_moves().iter().map(move_code).collect();
         root.anchor = true;
-        Ok(Tree { nodes: vec![root], edges: Vec::new(), root_hist, batch: Vec::new(), deferred: Vec::new(), vloss: 1.0,
-                  ground: Vec::new(), wtab: Vec::new(), vmean: false, tb_pieces: 0, tb_hits: 0,
+        Ok(Tree { nodes: vec![root], edges: Vec::new(), root_hist, root_hist_keys, batch: Vec::new(), deferred: Vec::new(), vloss: 1.0,
+                  ground: Vec::new(), wtab: Vec::new(), vmean: false, uw_on: false, tb_pieces: 0, tb_hits: 0,
                   rep_rule: 0, rep_undrawn: 0, cg_base: 1.0, cg_factor: 0.0, collide: 0, collisions: 0,
-                  contempt: 0.0, fpu_lc0: -1.0, pess: 0.0 })
+                  contempt: 0.0, fpu_lc0: -1.0, pess: 0.0, defer_delta: -1.0, defer_depth: 2, defer_cap: 1.0, qonly: 0, r50_k: 0.0,
+                  proven_on: false, mcgs_on: false, mcgs_hits: 0, mcgs_qhits: 0, tt: HashMap::new(),
+                  cached_batch: Vec::new(), miss_batch: Vec::new(),
+                  prover_queued: HashSet::new(),
+                  scout_queued: HashSet::new(),
+                  scout_boosted: HashSet::new() })
     }
 
     /// Probe the tables syzygy_open opened at every new node with at most max_pieces pieces
@@ -414,6 +819,432 @@ impl Tree {
         }
         self.contempt = c;
         Ok(c)
+    }
+
+    /// V11 Layered-DAG MCGS: share transposition nodes keyed on (zobrist_hash, depth, halfmoves).
+    /// Strictly acyclic (depth increases +1 per edge), exact 50-move clock, path-specific repetitions.
+    fn set_mcgs(&mut self, on: bool) -> PyResult<bool> {
+        if on != self.mcgs_on && self.nodes.len() > 1 {
+            return Err(PyValueError::new_err("set_mcgs: before the first select only"));
+        }
+        self.mcgs_on = on;
+        Ok(on)
+    }
+
+    /// V11 MCGS diagnostics: (transposition edge hits, zero-GPU-eval instant Q backups, TT size).
+    fn mcgs_stats(&self) -> (u64, u64, usize) {
+        (self.mcgs_hits, self.mcgs_qhits, self.tt.len())
+    }
+
+    /// V11: update draw contempt in-place on a reused tree and rebuild edge sums without dropping the tree.
+    fn set_contempt_live(&mut self, c: f32) -> PyResult<f32> {
+        if !(c.is_finite() && c.abs() <= 0.5) {
+            return Err(PyValueError::new_err("set_contempt_live: finite, |c| <= 0.5"));
+        }
+        if !self.batch.is_empty() || !self.deferred.is_empty() {
+            return Err(PyValueError::new_err("set_contempt_live between batches only, nothing deferred"));
+        }
+        if c != self.contempt {
+            self.contempt = c;
+            if self.nodes.len() > 1 {
+                if self.mcgs_on {
+                    self.recompute_dag();
+                } else {
+                    self.recompute(Vec::new())?;
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    /// V11 MCTS-Solver / StickyEndgames: propagate path-independent exact bounds (mate, stalemate,
+    /// insufficient material, Syzygy TB) upward and use them in selection / root_bounds.
+    fn set_proven(&mut self, on: bool) -> PyResult<bool> {
+        if !self.batch.is_empty() || !self.deferred.is_empty() {
+            return Err(PyValueError::new_err("set_proven between batches only, nothing deferred"));
+        }
+        self.proven_on = on;
+        if on {
+            for id in (0..self.nodes.len() as u32).rev() {
+                if self.nodes[id as usize].expanded {
+                    self.propagate_bound(id);
+                }
+            }
+        }
+        Ok(on)
+    }
+
+    /// V11: proven bounds (B_NONE=0, B_WIN=1, B_LOSS=2, B_DRAW=3 from child POV) and proven_ply
+    /// of each root edge's child, in root_stats order. (Child B_LOSS => root edge is a proven WIN!)
+    fn root_bounds(&self) -> (Vec<u8>, Vec<u16>) {
+        let r = &self.nodes[0];
+        let es = &self.edges[r.edge_start as usize..(r.edge_start + r.edge_len) as usize];
+        let mut bs = Vec::with_capacity(es.len());
+        let mut ps = Vec::with_capacity(es.len());
+        for e in es {
+            if e.child == NONE {
+                bs.push(B_NONE);
+                ps.push(0);
+            } else {
+                let cn = &self.nodes[e.child as usize];
+                bs.push(cn.bound);
+                ps.push(cn.proven_ply);
+            }
+        }
+        (bs, ps)
+    }
+
+    /// V12 System 1A: True if root has any child with bound == B_LOSS (exact proven WIN for root side).
+    fn root_has_proven_win(&self) -> bool {
+        if !self.proven_on {
+            return false;
+        }
+        let r = &self.nodes[0];
+        if r.bound == B_WIN {
+            return true;
+        }
+        for e in r.edge_start..r.edge_start + r.edge_len {
+            let c = self.edges[e as usize].child;
+            if c != NONE && self.nodes[c as usize].bound == B_LOSS {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// V12 System 1A: Drain completed exact df-pn proofs from `prover` into this tree (updating
+    /// `bound` + `proven_ply` + propagating upward via `propagate_bound`), then queue up to
+    /// `max_targets` unproved high-priority nodes (root, top root children, hot PV nodes).
+    /// Returns (applied_proofs, submitted_jobs, root_has_proven_win).
+    #[pyo3(signature = (prover, max_targets=6))]
+    fn sync_prover(&mut self, prover: &ProverPool, max_targets: usize) -> PyResult<(usize, usize, bool)> {
+        if !self.proven_on {
+            return Ok((0, 0, false));
+        }
+        let cur_gen = prover.current_gen();
+        let results = prover.drain_results();
+        let mut applied = 0usize;
+        for res in results {
+            if res.gen != cur_gen || !res.proven_win {
+                continue;
+            }
+            let nid = res.node_id;
+            if (nid as usize) >= self.nodes.len() {
+                continue;
+            }
+            if self.nodes[nid as usize].hash != res.hash {
+                continue;
+            }
+            if self.nodes[nid as usize].bound == B_WIN && self.nodes[nid as usize].proven_ply <= res.proven_ply {
+                continue;
+            }
+            let (expanded, es, el, par) = {
+                let n = &mut self.nodes[nid as usize];
+                n.bound = B_WIN;
+                n.proven_ply = res.proven_ply;
+                (n.expanded, n.edge_start, n.edge_len, n.parent)
+            };
+            // If prover identified the winning first move at an expanded node (especially root),
+            // materialize/mark that child as B_LOSS so root_bounds() and best_edge() pick it immediately!
+            if res.best_move != 0 && expanded {
+                if let Some(e) = (es..es + el).find(|&e| self.edges[e as usize].code == res.best_move) {
+                    let mut cid = self.edges[e as usize].child;
+                    if cid == NONE {
+                        cid = self.child(nid, e, res.best_move);
+                        self.edges[e as usize].child = cid;
+                    }
+                    let child_ply = res.proven_ply.saturating_sub(1);
+                    let cn = &mut self.nodes[cid as usize];
+                    if cn.bound == B_NONE || (cn.bound == B_LOSS && child_ply < cn.proven_ply) {
+                        cn.bound = B_LOSS;
+                        cn.proven_ply = child_ply;
+                    }
+                }
+            }
+            if par != NONE {
+                self.propagate_bound(par);
+            }
+            applied += 1;
+        }
+
+        let mut submitted = 0usize;
+        let max_q = prover.num_workers().saturating_mul(2).max(2);
+        if max_targets > 0 && prover.pending_len() < max_q && !self.root_has_proven_win() {
+            let mut cands: Vec<u32> = Vec::with_capacity(max_targets + 4);
+            // Priority 1: root (proves forced mate / Syzygy win for us)
+            if self.nodes[0].bound == B_NONE
+                && self.nodes[0].terminal == T_NONE
+                && !self.prover_queued.contains(&0)
+            {
+                cands.push(0);
+            }
+            // Priority 2: top 6 most-visited root children (proves opponent forced mate after our candidate move!)
+            if cands.len() < max_targets {
+                let r = &self.nodes[0];
+                let mut rkids: Vec<(f32, u32)> = Vec::new();
+                for e in r.edge_start..r.edge_start + r.edge_len {
+                    let ed = &self.edges[e as usize];
+                    if ed.child != NONE && ed.n >= 4.0 {
+                        let c = ed.child;
+                        let cn = &self.nodes[c as usize];
+                        if cn.bound == B_NONE && cn.terminal == T_NONE && !self.prover_queued.contains(&c) {
+                            rkids.push((ed.n, c));
+                        }
+                    }
+                }
+                rkids.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                for (_, c) in rkids.into_iter().take(6) {
+                    if cands.len() >= max_targets {
+                        break;
+                    }
+                    cands.push(c);
+                }
+            }
+            // Priority 3: hot PV interior nodes (depth 2..=6, n >= 32)
+            if cands.len() < max_targets {
+                let mut cur = 0u32;
+                for _depth in 0..6 {
+                    let nd = &self.nodes[cur as usize];
+                    if !nd.expanded || nd.edge_len == 0 {
+                        break;
+                    }
+                    let mut best_e = NONE;
+                    let mut best_n = -1.0f32;
+                    for e in nd.edge_start..nd.edge_start + nd.edge_len {
+                        let ed = &self.edges[e as usize];
+                        if ed.child != NONE && ed.n > best_n {
+                            best_n = ed.n;
+                            best_e = e;
+                        }
+                    }
+                    if best_e == NONE || best_n < 32.0 {
+                        break;
+                    }
+                    let nxt = self.edges[best_e as usize].child;
+                    let nn = &self.nodes[nxt as usize];
+                    if nn.depth >= 2
+                        && nn.bound == B_NONE
+                        && nn.terminal == T_NONE
+                        && !self.prover_queued.contains(&nxt)
+                        && !cands.contains(&nxt)
+                    {
+                        cands.push(nxt);
+                        if cands.len() >= max_targets {
+                            break;
+                        }
+                    }
+                    cur = nxt;
+                }
+            }
+            for nid in cands {
+                if prover.pending_len() >= max_q {
+                    break;
+                }
+                let hist = self.node_rep_hist(nid);
+                let nd = &self.nodes[nid as usize];
+                prover.submit(ProofJob {
+                    gen: cur_gen,
+                    node_id: nid,
+                    hash: nd.hash,
+                    pos: nd.pos.clone(),
+                    hist,
+                    stage1_nodes: 0,
+                    stage2_nodes: 0,
+                });
+                self.prover_queued.insert(nid);
+                submitted += 1;
+            }
+        }
+        Ok((applied, submitted, self.root_has_proven_win()))
+    }
+
+    /// V12 System 1B: Lift a single edge's prior at an expanded node `nid` to at least `target_prior`
+    /// and renormalize sibling priors to sum to 1.0 (never touches n/w/ws/w2, so sums_error stays 0).
+    fn boost_edge_prior(&mut self, nid: u32, mv_code: u16, target_prior: f32) -> bool {
+        if self.scout_boosted.contains(&(nid, mv_code)) {
+            return false;
+        }
+        let (expanded, es, el) = {
+            let n = &self.nodes[nid as usize];
+            (n.expanded, n.edge_start as usize, n.edge_len as usize)
+        };
+        if !expanded || el <= 1 {
+            return false;
+        }
+        let Some(pos) = (es..es + el).find(|&e| self.edges[e].code == mv_code) else {
+            return false;
+        };
+        let old_p = self.edges[pos].prior;
+        if old_p >= target_prior {
+            self.scout_boosted.insert((nid, mv_code));
+            return false;
+        }
+        let rest_sum: f32 = (es..es + el)
+            .filter(|&e| e != pos)
+            .map(|e| self.edges[e].prior)
+            .sum();
+        let new_p = target_prior.clamp(0.05, 0.60);
+        let scale = if rest_sum > 1e-9 { (1.0 - new_p) / rest_sum } else { 0.0 };
+        for e in es..es + el {
+            if e == pos {
+                self.edges[e].prior = new_p;
+            } else {
+                self.edges[e].prior *= scale;
+            }
+        }
+        self.scout_boosted.insert((nid, mv_code));
+        true
+    }
+
+    /// V12 System 1B: Drain completed TacScout alerts (prior-boost refutation injections) into this
+    /// tree, then queue root + top unqueued root children for async tactical scouting.
+    /// Returns (applied_boosts, submitted_jobs).
+    #[pyo3(signature = (scout, max_targets=6))]
+    fn sync_scout(&mut self, scout: &TacScoutPool, max_targets: usize) -> PyResult<(usize, usize)> {
+        let cur_gen = scout.current_gen();
+        let alerts = scout.drain_alerts();
+        let mut applied = 0usize;
+        for al in alerts {
+            if al.gen != cur_gen {
+                continue;
+            }
+            let nid = al.node_id;
+            if (nid as usize) >= self.nodes.len() || self.nodes[nid as usize].hash != al.hash {
+                continue;
+            }
+            if self.boost_edge_prior(nid, al.move_code, al.boost_prior) {
+                applied += 1;
+            }
+            // Optional 2nd-ply follow-up prior boost if child is already expanded
+            if al.pv1 != 0 && self.nodes[nid as usize].expanded {
+                let (es, el) = (self.nodes[nid as usize].edge_start, self.nodes[nid as usize].edge_len);
+                if let Some(e) = (es..es + el).find(|&e| self.edges[e as usize].code == al.move_code) {
+                    let cid = self.edges[e as usize].child;
+                    if cid != NONE && self.nodes[cid as usize].expanded {
+                        self.boost_edge_prior(cid, al.pv1, (al.boost_prior * 0.75).max(0.20));
+                    }
+                }
+            }
+        }
+
+        let mut submitted = 0usize;
+        let max_q = scout.num_workers().saturating_mul(2).max(2);
+        if max_targets > 0 && scout.pending_len() < max_q {
+            let mut cands: Vec<(u32, f32)> = Vec::with_capacity(max_targets + 2);
+            // Priority 1: root (find hidden tactical blows WE missed!)
+            if self.nodes[0].bound == B_NONE
+                && self.nodes[0].terminal == T_NONE
+                && !self.scout_queued.contains(&0)
+            {
+                let r = &self.nodes[0];
+                let (mut sn, mut sw) = (0.0f32, 0.0f32);
+                for e in r.edge_start..r.edge_start + r.edge_len {
+                    let ed = &self.edges[e as usize];
+                    sn += ed.n;
+                    sw += ed.w;
+                }
+                let rq = if sn > 0.0 { sw / sn } else { r.value };
+                cands.push((0, rq));
+            }
+            // Priority 2: top 6 visited root children (find hidden OPPONENT tactical refutations!)
+            if cands.len() < max_targets {
+                let r = &self.nodes[0];
+                let mut rkids: Vec<(f32, u32, f32)> = Vec::new();
+                for e in r.edge_start..r.edge_start + r.edge_len {
+                    let ed = &self.edges[e as usize];
+                    if ed.child != NONE && ed.n >= 8.0 {
+                        let c = ed.child;
+                        let cn = &self.nodes[c as usize];
+                        if cn.bound == B_NONE && cn.terminal == T_NONE && !self.scout_queued.contains(&c) {
+                            let den = if self.wtd() { ed.ws } else { ed.n };
+                            // Child side-to-move POV Q = -parent edge Q!
+                            let child_q = if den > 0.0 { -ed.w / den } else { cn.value };
+                            rkids.push((ed.n, c, child_q));
+                        }
+                    }
+                }
+                rkids.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                for (_, c, cq) in rkids.into_iter().take(6) {
+                    if cands.len() >= max_targets {
+                        break;
+                    }
+                    cands.push((c, cq));
+                }
+            }
+            for (nid, pq) in cands {
+                if scout.pending_len() >= max_q {
+                    break;
+                }
+                let hist = self.node_rep_hist(nid);
+                let nd = &self.nodes[nid as usize];
+                scout.submit(ScoutJob {
+                    gen: cur_gen,
+                    node_id: nid,
+                    hash: nd.hash,
+                    pos: nd.pos.clone(),
+                    hist,
+                    puct_q: pq,
+                });
+                self.scout_queued.insert(nid);
+                submitted += 1;
+            }
+        }
+        Ok((applied, submitted))
+    }
+
+    /// V11: for each node id, return (hist_keys: len(ids)*k*35 bytes oldest-from-current [t=0..k-1],
+    /// rep_counts: len(ids) u8 clamped to 2). Zero-padded before game start.
+    fn leaf_hist<'py>(&self, py: Python<'py>, ids: Vec<u32>, k: usize) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        if k == 0 || k > 32 {
+            return Err(PyValueError::new_err("leaf_hist: 1 <= k <= 32"));
+        }
+        let mut out = vec![0u8; ids.len() * k * 35];
+        let mut reps = Vec::with_capacity(ids.len());
+        let hlen = self.root_hist_keys.len();
+        for (i, &id) in ids.iter().enumerate() {
+            let nd = self.nodes.get(id as usize).ok_or_else(|| PyValueError::new_err("leaf_hist: no such node"))?;
+            let base = i * k * 35;
+            // walk parents for t = 0..k-1, then root_hist_keys backwards
+            let mut cur = id;
+            let mut t = 0usize;
+            while t < k && cur != NONE {
+                let off = base + t * 35;
+                out[off..off + 35].copy_from_slice(&self.nodes[cur as usize].key);
+                cur = self.nodes[cur as usize].parent;
+                t += 1;
+            }
+            let mut hi = hlen;
+            while t < k && hi > 0 {
+                hi -= 1;
+                let off = base + t * 35;
+                out[off..off + 35].copy_from_slice(&self.root_hist_keys[hi]);
+                t += 1;
+            }
+            // repetition count within since_irrev plies
+            let h = nd.hash;
+            let mut rem = nd.since_irrev;
+            let mut p = nd.parent;
+            let mut cnt = 0u8;
+            while rem > 0 {
+                if p == NONE {
+                    let back = rem as usize;
+                    let n = self.root_hist.len();
+                    for &x in &self.root_hist[n.saturating_sub(back)..] {
+                        if x == h {
+                            cnt = cnt.saturating_add(1);
+                        }
+                    }
+                    break;
+                }
+                if self.nodes[p as usize].hash == h {
+                    cnt = cnt.saturating_add(1);
+                }
+                p = self.nodes[p as usize].parent;
+                rem -= 1;
+            }
+            reps.push(cnt.min(2));
+        }
+        Ok((PyBytes::new(py, &out), PyBytes::new(py, &reps)))
     }
 
     /// Lc0's cpuct growth, cpuct + factor x ln((N + base) / base) with N the node's visits (Lc0:
@@ -477,6 +1308,58 @@ impl Tree {
         Ok(value)
     }
 
+    /// D2 deferred child evaluation (see the struct): delta < 0 turns it off. min_depth >= 1 (2 = the root's children
+    /// always evaluate), 0 <= cap <= 16. Not with set_weights or set_ground (their sums assume every backup carries
+    /// the node's own value).
+    #[pyo3(signature = (delta, min_depth=2, cap=1.0))]
+    fn set_defer(&mut self, delta: f32, min_depth: u16, cap: f32) -> PyResult<(f32, u16, f32)> {
+        if !delta.is_finite() || delta > 2.0 || !cap.is_finite() || !(0.0..=16.0).contains(&cap) || min_depth < 1 {
+            return Err(PyValueError::new_err("set_defer: finite delta <= 2, 0 <= cap <= 16, min_depth >= 1"));
+        }
+        if !self.batch.is_empty() {
+            return Err(PyValueError::new_err("set_defer between batches only"));
+        }
+        if delta >= 0.0 && (self.wtd() || !self.ground.is_empty()) {
+            return Err(PyValueError::new_err("set_defer: not with set_weights / set_ground"));
+        }
+        self.defer_delta = delta;
+        self.defer_depth = min_depth;
+        self.defer_cap = cap;
+        Ok((delta, min_depth, cap))
+    }
+
+    /// 50-move damping (see the struct): k = 0 turns it off, else 50 <= k <= 1000. Before the first select only (a
+    /// reused tree keeps its value: setting the same one again is a no-op); not with set_ground.
+    fn set_r50(&mut self, k: f32) -> PyResult<f32> {
+        if !(k == 0.0 || (k.is_finite() && (50.0..=1000.0).contains(&k))) {
+            return Err(PyValueError::new_err("set_r50: 0 or 50 <= k <= 1000"));
+        }
+        if k != self.r50_k && self.nodes.len() > 1 {
+            return Err(PyValueError::new_err("set_r50: before the first select only"));
+        }
+        if k > 0.0 && !self.ground.is_empty() {
+            return Err(PyValueError::new_err("set_r50: not with set_ground"));
+        }
+        let was = self.r50_k;
+        self.r50_k = k;
+        // a fresh tree whose root was expanded before this call: damp the root as fill() would have
+        if was == 0.0 && k > 0.0 && self.nodes.len() == 1 && self.nodes[0].expanded {
+            let (es, el) = (self.nodes[0].edge_start as usize, self.nodes[0].edge_len as usize);
+            let codes: Vec<u16> = self.edges[es..es + el].iter().map(|e| e.code).collect();
+            let (fnode, fq) = self.r50_factors(&self.nodes[0].pos, &codes);
+            for (j, e) in self.edges[es..es + el].iter_mut().enumerate() {
+                e.q0 *= fq[j];
+            }
+            self.nodes[0].value *= fnode;
+        }
+        Ok(k)
+    }
+
+    /// Selections backed up without an evaluation by set_defer so far (reroot keeps the count).
+    fn qonly_count(&self) -> u64 {
+        self.qonly
+    }
+
     /// Selections withdrawn as collisions so far (reroot keeps the count).
     fn collisions(&self) -> u64 {
         self.collisions
@@ -521,26 +1404,43 @@ impl Tree {
         self.vloss = vloss;
         let (mut ids, mut anc, mut pslot, mut ply) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut keys, mut pkeys, mut chk, mut codes, mut counts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..n {
+        // set_defer: Q-only selections do not count toward n (off: exactly n selections, bit for bit)
+        let defer_on = self.defer_delta >= 0.0;
+        let qmax = if defer_on { (self.defer_cap * n as f32).floor() as usize } else { 0 };
+        let qhit_max = if self.mcgs_on { 2 * n } else { 0 };
+        let (mut made, mut qmade, mut qhit_made) = (0usize, 0usize, 0usize);
+        while made < n {
             let hot = hot_min.max(hot_frac * self.nodes[0].nsum);
             let mut node = 0u32;
             let mut path = Vec::new();
+            let mut path_since = self.nodes[0].since_irrev;
+            let mut qsel = false;
             loop {
                 let e = self.best_edge(node, cpuct);
                 // vmean on a still unvisited move carries its first-play value (Lc0's, when set)
                 let fq = if self.vmean && self.fpu_lc0 >= 0.0 { self.fpu_q(node) } else { 0.0 };
-                let qv = {
+                let wtd = self.wtd();
+                let (qv, first_touch) = {
                     let ed = &mut self.edges[e as usize];
+                    let ft = ed.n == 0.0;
                     let qv = if self.vmean {
-                        let den = if self.wtab.is_empty() { ed.n } else { ed.ws };
-                        if den > 0.0 { ed.w / den } else if self.fpu_lc0 >= 0.0 { fq } else { ed.q0 }
+                        let den = if wtd { ed.ws } else { ed.n };
+                        if self.mcgs_on && ed.child != NONE && !ed.path_rep && ed.n > 0.0 {
+                            let cn = &self.nodes[ed.child as usize];
+                            if cn.expanded && cn.ws_tot > 0.0 {
+                                (-cn.w_tot + ed.vl_w) / (cn.ws_tot + ed.vl_n)
+                            } else if den > 0.0 { ed.w / den } else if self.fpu_lc0 >= 0.0 { fq } else { ed.q0 }
+                        } else if den > 0.0 { ed.w / den } else if self.fpu_lc0 >= 0.0 { fq } else { ed.q0 }
                     } else {
                         -1.0
                     };
+                    let dvw = if self.vmean { vloss * qv } else { -vloss };
                     ed.n += vloss;
-                    if self.vmean { ed.w += vloss * qv; } else { ed.w -= vloss; }
+                    ed.w += dvw;
                     ed.ws += vloss;
-                    qv
+                    ed.vl_n += vloss;
+                    ed.vl_w += dvw;
+                    (qv, ft)
                 };
                 self.nodes[node as usize].nsum += vloss;
                 path.push((node, e, qv));
@@ -550,11 +1450,43 @@ impl Tree {
                     c = self.child(node, e, code);
                     self.edges[e as usize].child = c;
                 }
+                if self.mcgs_on {
+                    path_since = if step_irrev(&self.nodes[node as usize].pos, &self.nodes[c as usize].pos) {
+                        0
+                    } else {
+                        path_since + 1
+                    };
+                    let cn = &self.nodes[c as usize];
+                    if cn.terminal == T_NONE && self.repeated_along_path(&path, cn.hash, path_since) {
+                        self.edges[e as usize].path_rep = true;
+                        self.batch.push(Sel { path, leaf: c, kind: 4 });
+                        break;
+                    }
+                    if first_touch && cn.expanded && cn.terminal == T_NONE && cn.ws_tot > 0.0 && qhit_made < qhit_max {
+                        let sel = Sel { path, leaf: c, kind: 5 };
+                        self.backup(std::slice::from_ref(&sel));
+                        self.mcgs_qhits += 1;
+                        qhit_made += 1;
+                        qsel = true;
+                        break;
+                    }
+                }
                 let cn = &self.nodes[c as usize];
                 if cn.terminal != T_NONE {
                     self.batch.push(Sel { path, leaf: c, kind: 2 });
                     break;
                 }
+                if !cn.expanded && defer_on && qmade < qmax && !cn.pending && cn.qcount == 0.0 && cn.vcount == 0.0
+                    && cn.zcount == 0.0 && cn.depth >= self.defer_depth && !cn.check && self.defer_ok(node, e) {
+                    // D2: the first visit carries the parent's Q head value of the move, backed up now
+                    let sel = Sel { path, leaf: c, kind: 3 };
+                    self.backup(std::slice::from_ref(&sel));
+                    self.qonly += 1;
+                    qmade += 1;
+                    qsel = true;
+                    break;
+                }
+                let cn = &self.nodes[c as usize];
                 if !cn.expanded {
                     if cn.pending {
                         self.batch.push(Sel { path, leaf: c, kind: 1 });
@@ -588,10 +1520,256 @@ impl Tree {
                 }
                 node = c;
             }
+            if !qsel {
+                made += 1;
+            }
         }
         Ok((PyBytes::new(py, &ids), PyBytes::new(py, &anc), PyBytes::new(py, &pslot),
             PyBytes::new(py, &ply), PyBytes::new(py, &keys), PyBytes::new(py, &pkeys),
             PyBytes::new(py, &chk), PyBytes::new(py, &codes), PyBytes::new(py, &counts)))
+    }
+
+    /// Fast synchronous selection through Rust NnCache: selects until either `target_misses`
+    /// unique cache misses or `max_leaves` total selections are reached. Cache hits and
+    /// intra-batch duplicates stay in Rust and are expanded in `expand_cached` without ever
+    /// crossing into Python. Returns (miss_keys, miss_reps, miss_codes, miss_counts, miss_hist,
+    /// made, n_leaves, n_hits).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn select_cached<'py>(
+        &mut self, py: Python<'py>,
+        cache: &NnCache,
+        target_misses: usize,
+        max_leaves: usize,
+        cpuct: f32,
+        vloss: f32,
+        hist_k: usize,
+        extra_hist: &[u8],
+    ) -> PyResult<(
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        usize,
+        usize,
+        usize,
+    )> {
+        if !self.nodes[0].expanded {
+            return Err(PyValueError::new_err("expand_root first"));
+        }
+        if !self.cached_batch.is_empty() || !self.miss_batch.is_empty() || !self.batch.is_empty() {
+            return Err(PyValueError::new_err("select_cached: previous batch not expanded"));
+        }
+        if extra_hist.len() % 35 != 0 {
+            return Err(PyValueError::new_err("select_cached: extra_hist length must be multiple of 35"));
+        }
+        self.vloss = vloss;
+        let cap_m = target_misses.min(max_leaves);
+        let mut miss_keys = Vec::with_capacity(cap_m * 35);
+        let mut miss_reps = Vec::with_capacity(cap_m);
+        let mut miss_codes = Vec::with_capacity(cap_m * 40 * 2);
+        let mut miss_counts = Vec::with_capacity(cap_m * 2);
+        let mut miss_hist = if hist_k > 1 {
+            Vec::with_capacity(cap_m * (hist_k - 1) * 35)
+        } else {
+            Vec::new()
+        };
+        let mut miss_seen: HashSet<[u8; 36]> = HashSet::with_capacity(cap_m * 2);
+        let mut made = 0usize;
+        let mut n_leaves = 0usize;
+        let mut n_hits = 0usize;
+        let mut n_misses = 0usize;
+        let qhit_max = if self.mcgs_on { 2 * max_leaves } else { 0 };
+        let mut qhit_made = 0usize;
+
+        while made < max_leaves && n_misses < target_misses {
+            let mut node = 0u32;
+            let mut path = Vec::new();
+            let mut path_since = self.nodes[0].since_irrev;
+            let mut qsel = false;
+            loop {
+                let e = self.best_edge(node, cpuct);
+                let fq = if self.vmean && self.fpu_lc0 >= 0.0 { self.fpu_q(node) } else { 0.0 };
+                let wtd = self.wtd();
+                let (qv, first_touch) = {
+                    let ed = &mut self.edges[e as usize];
+                    let ft = ed.n == 0.0;
+                    let qv = if self.vmean {
+                        let den = if wtd { ed.ws } else { ed.n };
+                        if self.mcgs_on && ed.child != NONE && !ed.path_rep && ed.n > 0.0 {
+                            let cn = &self.nodes[ed.child as usize];
+                            if cn.expanded && cn.ws_tot > 0.0 {
+                                (-cn.w_tot + ed.vl_w) / (cn.ws_tot + ed.vl_n)
+                            } else if den > 0.0 { ed.w / den } else if self.fpu_lc0 >= 0.0 { fq } else { ed.q0 }
+                        } else if den > 0.0 { ed.w / den } else if self.fpu_lc0 >= 0.0 { fq } else { ed.q0 }
+                    } else {
+                        -1.0
+                    };
+                    let dvw = if self.vmean { vloss * qv } else { -vloss };
+                    ed.n += vloss;
+                    ed.w += dvw;
+                    ed.ws += vloss;
+                    ed.vl_n += vloss;
+                    ed.vl_w += dvw;
+                    (qv, ft)
+                };
+                self.nodes[node as usize].nsum += vloss;
+                path.push((node, e, qv));
+                let mut c = self.edges[e as usize].child;
+                if c == NONE {
+                    let code = self.edges[e as usize].code;
+                    c = self.child(node, e, code);
+                    self.edges[e as usize].child = c;
+                }
+                if self.mcgs_on {
+                    path_since = if step_irrev(&self.nodes[node as usize].pos, &self.nodes[c as usize].pos) {
+                        0
+                    } else {
+                        path_since + 1
+                    };
+                    let cn = &self.nodes[c as usize];
+                    if cn.terminal == T_NONE && self.repeated_along_path(&path, cn.hash, path_since) {
+                        self.edges[e as usize].path_rep = true;
+                        self.batch.push(Sel { path, leaf: c, kind: 4 });
+                        break;
+                    }
+                    if first_touch && cn.expanded && cn.terminal == T_NONE && cn.ws_tot > 0.0 && qhit_made < qhit_max {
+                        let sel = Sel { path, leaf: c, kind: 5 };
+                        self.backup(std::slice::from_ref(&sel));
+                        self.mcgs_qhits += 1;
+                        qhit_made += 1;
+                        qsel = true;
+                        break;
+                    }
+                }
+                let cn = &self.nodes[c as usize];
+                if cn.terminal != T_NONE {
+                    self.batch.push(Sel { path, leaf: c, kind: 2 });
+                    break;
+                }
+                if !cn.expanded {
+                    if cn.pending {
+                        self.batch.push(Sel { path, leaf: c, kind: 1 });
+                        break;
+                    }
+                    let rep = self.leaf_rep(c);
+                    let mut k36 = [0u8; 36];
+                    k36[..35].copy_from_slice(&self.nodes[c as usize].key);
+                    k36[35] = rep;
+                    let legal: Vec<u16> = self.nodes[c as usize].pos.legal_moves().iter().map(move_code).collect();
+                    let cn = &mut self.nodes[c as usize];
+                    cn.pending = true;
+                    cn.anchor = true;
+                    cn.ply = 0;
+                    n_leaves += 1;
+                    if cache.entries.contains_key(&k36) || miss_seen.contains(&k36) {
+                        cn.legal = legal;
+                        self.cached_batch.push((c, k36));
+                        n_hits += 1;
+                    } else {
+                        miss_seen.insert(k36);
+                        miss_keys.extend_from_slice(&cn.key);
+                        miss_reps.push(rep);
+                        miss_counts.extend_from_slice(&(legal.len() as u16).to_le_bytes());
+                        for &x in &legal {
+                            miss_codes.extend_from_slice(&x.to_le_bytes());
+                        }
+                        cn.legal = legal;
+                        if hist_k > 1 {
+                            self.write_leaf_hist(c, hist_k, extra_hist, &mut miss_hist);
+                        }
+                        self.miss_batch.push((c, k36));
+                        n_misses += 1;
+                    }
+                    self.batch.push(Sel { path, leaf: c, kind: 0 });
+                    break;
+                }
+                node = c;
+            }
+            if !qsel {
+                made += 1;
+            }
+        }
+        Ok((
+            PyBytes::new(py, &miss_keys),
+            PyBytes::new(py, &miss_reps),
+            PyBytes::new(py, &miss_codes),
+            PyBytes::new(py, &miss_counts),
+            PyBytes::new(py, &miss_hist),
+            PyBytes::new(py, &[]),
+            made,
+            n_leaves,
+            n_hits,
+        ))
+    }
+
+    /// Expand the pending leaves from the last `select_cached` call: inserts GPU miss outputs
+    /// into `cache`, shapes opponent priors (`popp`) and FPU `q0 = val - fpu` directly in Rust,
+    /// expands both misses and cached hits, trims `cache`, and backs up the batch.
+    fn expand_cached(
+        &mut self,
+        cache: &mut NnCache,
+        miss_priors_b: &[u8],
+        miss_vals_b: &[u8],
+        root_black: bool,
+        popp: f32,
+        fpu: f32,
+    ) -> PyResult<()> {
+        if miss_priors_b.len() % 4 != 0 || miss_vals_b.len() % 4 != 0 {
+            return Err(PyValueError::new_err("expand_cached: byte buffers must be 4-byte aligned"));
+        }
+        let n_miss = self.miss_batch.len();
+        if miss_vals_b.len() != n_miss * 4 {
+            return Err(PyValueError::new_err("expand_cached: miss_vals length mismatch"));
+        }
+        let miss_batch = std::mem::take(&mut self.miss_batch);
+        let cached_batch = std::mem::take(&mut self.cached_batch);
+        let mut pr_off = 0usize;
+        let mut pr_buf: Vec<f32> = Vec::with_capacity(64);
+        for (idx, (id, k36)) in miss_batch.into_iter().enumerate() {
+            let n_leg = self.nodes[id as usize].legal.len();
+            let byte_end = (pr_off + n_leg) * 4;
+            if byte_end > miss_priors_b.len() {
+                return Err(PyValueError::new_err("expand_cached: miss_priors shorter than legal moves"));
+            }
+            let slice_b = &miss_priors_b[pr_off * 4..byte_end];
+            let mut raw_pr = Vec::with_capacity(n_leg);
+            for c in slice_b.chunks_exact(4) {
+                raw_pr.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            let vb = &miss_vals_b[idx * 4..(idx + 1) * 4];
+            let val = f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
+            let opp = ((k36[32] & 1) != 0) != root_black;
+            self.fill_fpu(id, &raw_pr, val, fpu, opp, popp, &mut pr_buf)?;
+            cache.insert_one(k36, raw_pr, val);
+            pr_off += n_leg;
+        }
+        for (id, k36) in cached_batch {
+            let (raw_pr, val) = cache
+                .entries
+                .get(&k36)
+                .ok_or_else(|| PyValueError::new_err("expand_cached: missing cached key"))?;
+            let opp = ((k36[32] & 1) != 0) != root_black;
+            self.fill_fpu(id, raw_pr, *val, fpu, opp, popp, &mut pr_buf)?;
+        }
+        cache.trim();
+        let batch = std::mem::take(&mut self.batch);
+        let mut now = Vec::with_capacity(batch.len());
+        let mut gone = Vec::new();
+        for s in batch {
+            if s.kind == 1 && self.collide == 1 {
+                gone.push(s);
+            } else {
+                now.push(s);
+            }
+        }
+        if !gone.is_empty() {
+            self.withdraw(&gone);
+            self.collisions += gone.len() as u64;
+        }
+        self.backup(&now);
+        Ok(())
     }
 
     /// Fill the evaluated leaves of the last select() (priors and Q values flat, in the leaf
@@ -623,7 +1801,7 @@ impl Tree {
         let mut gone = Vec::new();
         for s in batch {
             let leaf = &self.nodes[s.leaf as usize];
-            if s.kind != 2 && !leaf.expanded && leaf.pending {
+            if s.kind != 2 && s.kind != 4 && !leaf.expanded && leaf.pending {
                 self.deferred.push(s);
             } else if s.kind == 1 && self.collide == 1 {
                 gone.push(s);              // a collision, withdrawn (Lc0)
@@ -672,9 +1850,12 @@ impl Tree {
         for s in &all {
             for &(node, e, qv) in &s.path {
                 let ed = &mut self.edges[e as usize];
+                let dvw = if self.vmean { vl * qv } else { -vl };
                 ed.n -= vl;
-                if self.vmean { ed.w -= vl * qv; } else { ed.w += vl; }
+                ed.w -= dvw;
                 ed.ws -= vl;
+                ed.vl_n -= vl;
+                ed.vl_w -= dvw;
                 self.nodes[node as usize].nsum -= vl;
             }
             let leaf = &mut self.nodes[s.leaf as usize];
@@ -697,7 +1878,18 @@ impl Tree {
     fn root_stats(&self) -> (Vec<u16>, Vec<f32>, Vec<f32>) {
         let r = &self.nodes[0];
         let es = &self.edges[r.edge_start as usize..(r.edge_start + r.edge_len) as usize];
-        (es.iter().map(|e| e.code).collect(), es.iter().map(|e| e.n).collect(), es.iter().map(|e| e.w).collect())
+        let wtd = self.wtd();
+        let ws = es.iter().map(|e| {
+            if self.mcgs_on && e.child != NONE && !e.path_rep && e.n > 0.0 {
+                let cn = &self.nodes[e.child as usize];
+                if cn.expanded && cn.ws_tot > 0.0 {
+                    let den = if wtd { e.ws } else { e.n };
+                    return (-cn.w_tot / cn.ws_tot) * den;
+                }
+            }
+            e.w
+        }).collect();
+        (es.iter().map(|e| e.code).collect(), es.iter().map(|e| e.n).collect(), ws)
     }
 
     /// Root edges' weight sums (= visits unless set_weights) and weighted sums of squared
@@ -717,8 +1909,47 @@ impl Tree {
         if !self.batch.is_empty() || !self.deferred.is_empty() {
             return Err(PyValueError::new_err("set_weights between batches only, nothing deferred"));
         }
+        if self.defer_delta >= 0.0 {
+            return Err(PyValueError::new_err("set_weights: not with set_defer"));
+        }
         self.wtab = tab;
         self.recompute(Vec::new())
+    }
+
+    /// V10 U1: per-node backup weights on / off (see uw_on); sums already in the tree are rebuilt.
+    fn set_uw(&mut self, on: bool) -> PyResult<()> {
+        if !self.batch.is_empty() || !self.deferred.is_empty() {
+            return Err(PyValueError::new_err("set_uw between batches only, nothing deferred"));
+        }
+        if on && self.defer_delta >= 0.0 {
+            return Err(PyValueError::new_err("set_uw: not with set_defer"));
+        }
+        if on == self.uw_on {
+            return Ok(());                      // unchanged (a reused tree): no rebuild
+        }
+        self.uw_on = on;
+        self.recompute(Vec::new())
+    }
+
+    /// V10 U1: the backup weight of each listed node, set before its value is first backed up (a pending leaf of
+    /// this batch, or any node no backup has carried yet); every weight finite and > 0.
+    fn set_leaf_uw(&mut self, ids: Vec<u32>, w: Vec<f32>) -> PyResult<()> {
+        if ids.len() != w.len() {
+            return Err(PyValueError::new_err("set_leaf_uw: ids and weights differ in length"));
+        }
+        for (&id, &x) in ids.iter().zip(w.iter()) {
+            if !(x > 0.0) || !x.is_finite() {
+                return Err(PyValueError::new_err("set_leaf_uw: every weight must be finite and > 0"));
+            }
+            let n = self.nodes.get(id as usize).ok_or_else(|| PyValueError::new_err("set_leaf_uw: no such node"))?;
+            if n.vcount != 0.0 || n.zcount != 0.0 || n.qcount != 0.0 {
+                return Err(PyValueError::new_err("set_leaf_uw: the node's value is already backed up"));
+            }
+        }
+        for (&id, &x) in ids.iter().zip(w.iter()) {
+            self.nodes[id as usize].uw = x;
+        }
+        Ok(())
     }
 
     /// Virtual mean for the selections of every later batch (see Tree.vmean); off = virtual loss.
@@ -786,6 +2017,10 @@ impl Tree {
         if !self.batch.is_empty() || !self.deferred.is_empty() {
             return Err(PyValueError::new_err("recompute between batches only, nothing deferred"));
         }
+        if self.mcgs_on && bias.is_empty() {
+            self.recompute_dag();
+            return Ok(());
+        }
         let (s, n, ws) = self.sums(&bias);
         for id in 1..self.nodes.len() {
             let e = self.nodes[id].edge_in;
@@ -797,7 +2032,7 @@ impl Tree {
         }
         for id in 0..self.nodes.len() {
             let nd = &self.nodes[id];
-            let own = (nd.vcount + nd.zcount) as f64;
+            let own = (nd.vcount + nd.zcount + nd.qcount) as f64;
             self.nodes[id].nsum = (n[id] - own) as f32;
         }
         Ok(())
@@ -897,7 +2132,7 @@ impl Tree {
     /// position was never expanded, else the old state slots of the kept nodes in their new
     /// order (slot i of the new tree = old slot out[i], ascending): the caller compacts its pool.
     fn reroot(&mut self, codes: Vec<u16>, hist: Vec<String>) -> PyResult<Option<Vec<i32>>> {
-        if !self.batch.is_empty() || !self.deferred.is_empty() {
+        if !self.batch.is_empty() || !self.deferred.is_empty() || !self.cached_batch.is_empty() || !self.miss_batch.is_empty() {
             return Err(PyValueError::new_err("reroot between batches only, nothing deferred"));
         }
         // with contempt the kept statistics favour the old root's side: an odd number of moves
@@ -921,23 +2156,36 @@ impl Tree {
             return Ok(None);
         }
         let mut root_hist = Vec::new();
+        let mut root_hist_keys = Vec::new();
         for f in &hist {
-            root_hist.push(hash(&parse(f)?));
+            let hp = parse(f)?;
+            root_hist.push(hash(&hp));
+            root_hist_keys.push(board_key(&hp));
         }
-        // the subtree, parents before children (child ids are always larger than their parent's)
+        // the subgraph reachable from r (deduplicated BFS for Layered-DAG MCGS)
+        let mut seen = vec![false; self.nodes.len()];
+        seen[r as usize] = true;
         let mut keep = vec![r];
         let mut i = 0;
         while i < keep.len() {
             let n = &self.nodes[keep[i] as usize];
             for e in n.edge_start..n.edge_start + n.edge_len {
                 let c = self.edges[e as usize].child;
-                if c != NONE {
+                if c != NONE && !seen[c as usize] {
+                    seen[c as usize] = true;
                     keep.push(c);
                 }
             }
             i += 1;
         }
-        keep.sort_unstable();
+        if self.mcgs_on {
+            // Layered DAG: sort by (depth, id) so new root r (depth d0) is GUARANTEED index 0
+            // even when a transposed descendant c under r was originally created with id < r!
+            keep.sort_unstable_by_key(|&id| (self.nodes[id as usize].depth, id));
+        } else {
+            keep.sort_unstable();
+        }
+        assert_eq!(keep[0], r, "reroot: new root must be at index 0");
         let mut map = vec![NONE; self.nodes.len()];
         for (j, &id) in keep.iter().enumerate() {
             map[id as usize] = j as u32;
@@ -950,19 +2198,33 @@ impl Tree {
         for &id in &keep {
             let mut n = old_nodes[id as usize].take().expect("each node kept once");
             let es = edges.len() as u32;
+            let mut cleared_rep = false;
             for e in n.edge_start..n.edge_start + n.edge_len {
                 let ed = &self.edges[e as usize];
-                edges.push(Edge { code: ed.code, prior: ed.prior, q0: ed.q0, n: ed.n, w: ed.w, ws: ed.ws, w2: ed.w2,
-                                  child: if ed.child == NONE { NONE } else { map[ed.child as usize] } });
+                if self.mcgs_on && ed.path_rep {
+                    cleared_rep = true;
+                    edges.push(Edge { code: ed.code, prior: ed.prior, q0: ed.q0, n: 0.0, w: 0.0, ws: 0.0, w2: 0.0,
+                                      child: if ed.child == NONE { NONE } else { map[ed.child as usize] },
+                                      vl_n: 0.0, vl_w: 0.0, path_rep: false });
+                } else {
+                    edges.push(Edge { code: ed.code, prior: ed.prior, q0: ed.q0, n: ed.n, w: ed.w, ws: ed.ws, w2: ed.w2,
+                                      child: if ed.child == NONE { NONE } else { map[ed.child as usize] },
+                                      vl_n: 0.0, vl_w: 0.0, path_rep: false });
+                }
+            }
+            if cleared_rep {
+                n.nsum = edges[es as usize..es as usize + n.edge_len as usize].iter().map(|e| e.n).sum();
             }
             n.edge_start = es;
             n.depth -= d0;
+            n.parents.clear();
             if id == r {
                 n.parent = NONE;
                 n.edge_in = NONE;
                 n.since_irrev = root_hist.len() as u32;    // as Tree::new sets it
             } else {
-                n.parent = map[n.parent as usize];
+                n.parent = if n.parent != NONE { map[n.parent as usize] } else { NONE };
+                n.edge_in = NONE;
             }
             nodes.push(n);
         }
@@ -974,23 +2236,54 @@ impl Tree {
             old_slots.push(nodes[j].slot);
             nodes[j].slot = i as i32;
         }
-        // edge_in: each kept child's edge in its (kept) parent's new edge block
+        // edge_in & DAG parents: rebuild from kept edges (ascending depth order -> p < c always)
         for p in 0..nodes.len() {
             let (es, el) = (nodes[p].edge_start, nodes[p].edge_len);
             for e in es..es + el {
                 let c = edges[e as usize].child;
                 if c != NONE {
-                    nodes[c as usize].edge_in = e;
+                    let irrev = if self.mcgs_on && c != 0 {
+                        step_irrev(&nodes[p].pos, &nodes[c as usize].pos)
+                    } else {
+                        false
+                    };
+                    let psince = nodes[p].since_irrev;
+                    let cn = &mut nodes[c as usize];
+                    if cn.parent == NONE && c != 0 {
+                        cn.parent = p as u32;
+                    }
+                    if cn.edge_in == NONE || cn.parent == p as u32 {
+                        cn.edge_in = e;
+                    }
+                    if self.mcgs_on && c != 0 && cn.parent == p as u32 {
+                        cn.since_irrev = if irrev { 0 } else { psince + 1 };
+                    }
+                    if self.mcgs_on && cn.parent != p as u32 && !cn.parents.contains(&(p as u32)) {
+                        cn.parents.push(p as u32);
+                    }
+                }
+            }
+        }
+        self.tt.clear();
+        if self.mcgs_on {
+            for (j, nd) in nodes.iter().enumerate() {
+                if j > 0 && nd.terminal == T_NONE && !nd.rep {
+                    let hm = nd.pos.halfmoves().min(255) as u8;
+                    self.tt.insert((nd.hash, nd.depth, hm), j as u32);
                 }
             }
         }
         self.nodes = nodes;
         self.edges = edges;
         self.root_hist = root_hist;
+        self.root_hist_keys = root_hist_keys;
+        self.prover_queued.clear();
+        self.scout_queued.clear();
+        self.scout_boosted.clear();
         // a repetition draw whose earlier occurrence was inside the tree may now lie at or
         // before the new root, where (rule 2 at the root, both rules before it) it needs a third
         // occurrence. Never the reverse: the history only gains positions that were in the tree
-        if self.rep_rule > 0 {
+        if self.rep_rule > 0 && !self.mcgs_on {
             for id in 1..self.nodes.len() as u32 {
                 if self.nodes[id as usize].rep && !self.repeated(id) {
                     self.undraw(id);
@@ -1121,6 +2414,33 @@ impl Tree {
         (n, w)
     }
 
+    /// V10 A3 (puct_rs --cascade): the expanded, non-terminal nodes at depth <= max_depth or with >= min_visits visits
+    /// through their parent edge, the root always, in id order, packed as wm_nodes (ids, keys, in-check, edge codes,
+    /// counts, plies). A walk from the root that never enters a child below both bounds (a node has no more visits than
+    /// its parent edge), so it costs the nodes found, not the tree. Read only; between batches.
+    #[allow(clippy::type_complexity)]
+    fn casc_nodes<'py>(&self, py: Python<'py>, min_visits: f32, max_depth: u16)
+        -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>, Bound<'py, PyBytes>, Bound<'py, PyBytes>,
+            Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+        let mut out: Vec<u32> = Vec::new();
+        let mut stack: Vec<u32> = if self.nodes.is_empty() { Vec::new() } else { vec![0] };
+        while let Some(id) = stack.pop() {
+            let n = &self.nodes[id as usize];
+            if !n.expanded || n.terminal != T_NONE {
+                continue;
+            }
+            out.push(id);
+            for e in n.edge_start..n.edge_start + n.edge_len {
+                let ed = &self.edges[e as usize];
+                if ed.child != NONE && (n.depth + 1 <= max_depth || ed.n >= min_visits) {
+                    stack.push(ed.child);
+                }
+            }
+        }
+        out.sort_unstable();
+        self.pack_nodes(py, &out)
+    }
+
     /// An expanded node's edges: (move codes, priors, Q estimates q0, visits, value sums).
     /// For diagnostics.
     fn node_edges(&self, id: u32) -> PyResult<(Vec<u16>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
@@ -1196,9 +2516,12 @@ impl Tree {
         for s in sels {
             for &(node, e, qv) in &s.path {
                 let ed = &mut self.edges[e as usize];
+                let dvw = if self.vmean { vl * qv } else { -vl };
                 ed.n -= vl;
-                if self.vmean { ed.w -= vl * qv; } else { ed.w += vl; }
+                ed.w -= dvw;
                 ed.ws -= vl;
+                ed.vl_n -= vl;
+                ed.vl_w -= dvw;
                 self.nodes[node as usize].nsum -= vl;
             }
         }
@@ -1208,23 +2531,58 @@ impl Tree {
     /// its exact value, an expanded leaf its own value, anything else 0 (counted in zcount).
     fn backup(&mut self, sels: &[Sel]) {
         let vl = self.vloss;
-        let (weighted, vmean) = (!self.wtab.is_empty(), self.vmean);
+        let (weighted, vmean, mcgs) = (self.wtd(), self.vmean, self.mcgs_on);
         for s in sels {
-            let leaf = &self.nodes[s.leaf as usize];
-            let mut v = match s.kind {
-                2 => self.tv(leaf),
-                _ => if leaf.expanded { leaf.value } else { 0.0 },
-            };
-            if s.kind == 2 || leaf.expanded {
-                self.nodes[s.leaf as usize].vcount += 1.0;
-            } else {
-                self.nodes[s.leaf as usize].zcount += 1.0;      // backed up 0, not its value
-            }
+            let mut v;
             let wt = self.wt(s.leaf);
+            if s.kind == 3 {
+                // set_defer: the parent's Q head value of the move (the mover's side) is the leaf's value negated
+                v = -self.edges[s.path.last().expect("a Q-only selection has a path").1 as usize].q0;
+                let nd = &mut self.nodes[s.leaf as usize];
+                nd.qcount += 1.0;
+                nd.qsum += v;
+                if mcgs {
+                    nd.n_tot += 1.0;
+                    nd.ws_tot += wt;
+                    nd.w_tot += wt * v;
+                }
+            } else if s.kind == 4 {
+                // MCGS path-specific repetition draw (shared node is not mutated)
+                let d = self.nodes[s.leaf as usize].depth;
+                v = if self.contempt != 0.0 {
+                    if d % 2 == 0 { -self.contempt } else { self.contempt }
+                } else {
+                    0.0
+                };
+            } else if s.kind == 5 {
+                // MCGS zero-GPU-eval instant TT-hit backup: import shared child's current refined Q
+                let leaf = &self.nodes[s.leaf as usize];
+                v = if leaf.ws_tot > 0.0 { leaf.w_tot / leaf.ws_tot } else { leaf.value };
+            } else {
+                let leaf = &self.nodes[s.leaf as usize];
+                v = match s.kind {
+                    2 => self.tv(leaf),
+                    _ => if leaf.expanded { leaf.value } else { 0.0 },
+                };
+                if s.kind == 2 || leaf.expanded {
+                    let nd = &mut self.nodes[s.leaf as usize];
+                    nd.vcount += 1.0;
+                    if mcgs {
+                        nd.n_tot += 1.0;
+                        nd.ws_tot += wt;
+                        nd.w_tot += wt * v;
+                    }
+                } else {
+                    self.nodes[s.leaf as usize].zcount += 1.0;      // backed up 0, not its value
+                }
+            }
             for &(node, e, qv) in s.path.iter().rev() {
                 v = -v;
                 let ed = &mut self.edges[e as usize];
+                let dvw = if vmean { vl * qv } else { -vl };
                 ed.n += 1.0 - vl;
+                ed.vl_n -= vl;
+                ed.vl_w -= dvw;
                 if weighted || vmean {
                     // the selection's virtual term comes off (vl at -1, or vl at the mean qv)
                     // and the value goes in with the leaf's weight
@@ -1236,7 +2594,61 @@ impl Tree {
                     ed.ws += 1.0 - vl;
                 }
                 ed.w2 += wt * v * v;
-                self.nodes[node as usize].nsum += 1.0 - vl;
+                let pn = &mut self.nodes[node as usize];
+                pn.nsum += 1.0 - vl;
+                if mcgs {
+                    pn.n_tot += 1.0;
+                    pn.ws_tot += wt;
+                    pn.w_tot += wt * v;
+                }
+            }
+        }
+    }
+
+    /// Bottom-up topological value rebuild for Layered-DAG MCGS (e.g. after set_contempt_live).
+    fn recompute_dag(&mut self) {
+        let mut order: Vec<usize> = (0..self.nodes.len()).collect();
+        order.sort_by(|&a, &b| self.nodes[b].depth.cmp(&self.nodes[a].depth));
+        let weighted = self.wtd();
+        for id in order {
+            let (term, val, vcnt, es, el, expanded, depth) = {
+                let nd = &self.nodes[id];
+                (nd.terminal, nd.value, nd.vcount, nd.edge_start, nd.edge_len, nd.expanded, nd.depth)
+            };
+            if term != T_NONE {
+                let tv = self.tv(&self.nodes[id]);
+                let nd = &mut self.nodes[id];
+                nd.w_tot = nd.ws_tot * tv;
+                continue;
+            }
+            let own_w = if weighted { vcnt * self.wt(id as u32) } else { vcnt };
+            let mut sum_w = (own_w as f64) * (val as f64);
+            let mut sum_ws = own_w as f64;
+            if expanded {
+                for e in es..es + el {
+                    let ed = &self.edges[e as usize];
+                    let ews = if weighted { ed.ws } else { ed.n };
+                    if ews <= 0.0 || ed.child == NONE {
+                        continue;
+                    }
+                    let q_edge = if ed.path_rep {
+                        if self.contempt != 0.0 {
+                            if depth % 2 == 0 { -self.contempt } else { self.contempt }
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        let cn = &self.nodes[ed.child as usize];
+                        if cn.ws_tot > 0.0 { -cn.w_tot / cn.ws_tot } else { -cn.value }
+                    };
+                    self.edges[e as usize].w = (ews as f64 * q_edge as f64) as f32;
+                    sum_w += (ews as f64) * (q_edge as f64);
+                    sum_ws += ews as f64;
+                }
+            }
+            if sum_ws > 0.0 {
+                let nd = &mut self.nodes[id];
+                nd.w_tot = (sum_w / sum_ws * nd.ws_tot as f64) as f32;
             }
         }
     }
@@ -1246,7 +2658,7 @@ impl Tree {
     /// parent edge with the parent mover's sign, and alternating sign further up.
     fn shift_value(&mut self, id: u32, delta: f32) {
         let mut d = -(self.nodes[id as usize].vcount as f64) * delta as f64;
-        if !self.wtab.is_empty() {
+        if self.wtd() {
             d *= self.wt(id) as f64;
         }
         if d == 0.0 {
@@ -1277,7 +2689,7 @@ impl Tree {
         let mut s = vec![0f64; m];
         let mut n = vec![0f64; m];
         let mut ws = vec![0f64; m];
-        let weighted = !self.wtab.is_empty();
+        let weighted = self.wtd();
         for id in (0..m).rev() {
             let nd = &self.nodes[id];
             let v = if nd.terminal != T_NONE {
@@ -1291,6 +2703,11 @@ impl Tree {
             s[id] += if weighted { nd.vcount as f64 * wt * v } else { nd.vcount as f64 * v };
             n[id] += (nd.vcount + nd.zcount) as f64;
             ws[id] += if weighted { (nd.vcount + nd.zcount) as f64 * wt } else { (nd.vcount + nd.zcount) as f64 };
+            if nd.qcount > 0.0 {                // set_defer (never with weights): Q-only backups
+                s[id] += nd.qsum as f64;
+                n[id] += nd.qcount as f64;
+                ws[id] += nd.qcount as f64;
+            }
             if nd.parent != NONE {
                 let p = nd.parent as usize;
                 s[p] -= s[id];
@@ -1306,8 +2723,16 @@ impl Tree {
             return Err(PyValueError::new_err("one prior and one Q per legal move"));
         }
         let start = self.edges.len() as u32;
+        // set_r50: damping factors (off: the evaluator's values, bit for bit)
+        let (fnode, fq): (f32, Vec<f32>) = if self.r50_k > 0.0 {
+            self.r50_factors(&self.nodes[id as usize].pos, &legal)
+        } else {
+            (1.0, Vec::new())
+        };
         for (i, &code) in legal.iter().enumerate() {
-            self.edges.push(Edge { code, prior: prior[i], q0: q0[i], n: 0.0, w: 0.0, ws: 0.0, w2: 0.0, child: NONE });
+            let q = if fq.is_empty() { q0[i] } else { q0[i] * fq[i] };
+            self.edges.push(Edge { code, prior: prior[i], q0: q, n: 0.0, w: 0.0, ws: 0.0, w2: 0.0, child: NONE,
+                                   vl_n: 0.0, vl_w: 0.0, path_rep: false });
         }
         // grounding: a world-model child of a corrected chain node continues its chain
         let p = self.nodes[id as usize].parent;
@@ -1319,7 +2744,7 @@ impl Tree {
         n.expanded = true;
         n.pending = false;
         n.slot = slot;
-        n.value = value;
+        n.value = if fnode != 1.0 { value * fnode } else { value };
         n.legal = legal;
         // a world-model step always returns a state slot: a node selected for one that comes
         // back without a slot was evaluated by the evaluator instead (state pool full), so it is
@@ -1340,6 +2765,156 @@ impl Tree {
                 e.q0 += c;
             }
         }
+        Ok(())
+    }
+
+    /// Hashes of ancestor positions since the last irreversible move before `id` (excluding `id` itself),
+    /// for exact repetition detection inside async df-pn proofs.
+    fn node_rep_hist(&self, id: u32) -> Vec<u64> {
+        let nd = &self.nodes[id as usize];
+        let mut rem = nd.since_irrev;
+        let mut out = Vec::with_capacity((rem as usize).min(64));
+        let mut p = nd.parent;
+        while rem > 0 {
+            if p == NONE {
+                let back = rem as usize;
+                let n = self.root_hist.len();
+                out.extend_from_slice(&self.root_hist[n.saturating_sub(back)..]);
+                break;
+            }
+            out.push(self.nodes[p as usize].hash);
+            p = self.nodes[p as usize].parent;
+            rem -= 1;
+        }
+        out
+    }
+
+    fn leaf_rep(&self, id: u32) -> u8 {
+        let nd = &self.nodes[id as usize];
+        let h = nd.hash;
+        let mut rem = nd.since_irrev;
+        let mut p = nd.parent;
+        let mut cnt = 0u8;
+        while rem > 0 {
+            if p == NONE {
+                let back = rem as usize;
+                let n = self.root_hist.len();
+                for &x in &self.root_hist[n.saturating_sub(back)..] {
+                    if x == h {
+                        cnt = cnt.saturating_add(1);
+                    }
+                }
+                break;
+            }
+            if self.nodes[p as usize].hash == h {
+                cnt = cnt.saturating_add(1);
+            }
+            p = self.nodes[p as usize].parent;
+            rem -= 1;
+        }
+        cnt.min(2)
+    }
+
+    fn write_leaf_hist(&self, id: u32, hist_k: usize, extra_hist: &[u8], out: &mut Vec<u8>) {
+        let k1 = hist_k - 1;
+        let base = out.len();
+        out.resize(base + k1 * 35, 0u8);
+        let mut cur = self.nodes[id as usize].parent;
+        let mut t = 0usize;
+        while t < k1 && cur != NONE {
+            let off = base + t * 35;
+            out[off..off + 35].copy_from_slice(&self.nodes[cur as usize].key);
+            cur = self.nodes[cur as usize].parent;
+            t += 1;
+        }
+        let mut hi = self.root_hist_keys.len();
+        while t < k1 && hi > 0 {
+            hi -= 1;
+            let off = base + t * 35;
+            out[off..off + 35].copy_from_slice(&self.root_hist_keys[hi]);
+            t += 1;
+        }
+        let extra_n = extra_hist.len() / 35;
+        let mut ei = 0usize;
+        while t < k1 && ei < extra_n {
+            let off = base + t * 35;
+            out[off..off + 35].copy_from_slice(&extra_hist[ei * 35..(ei + 1) * 35]);
+            ei += 1;
+            t += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_fpu(
+        &mut self,
+        id: u32,
+        raw_pr: &[f32],
+        value: f32,
+        fpu: f32,
+        opp: bool,
+        popp: f32,
+        pr_buf: &mut Vec<f32>,
+    ) -> PyResult<()> {
+        let legal = std::mem::take(&mut self.nodes[id as usize].legal);
+        if raw_pr.len() != legal.len() {
+            self.nodes[id as usize].legal = legal;
+            return Err(PyValueError::new_err("fill_fpu: prior length != legal moves"));
+        }
+        let pr_slice: &[f32] = if opp && popp != 1.0 {
+            let inv = 1.0f64 / (popp as f64);
+            let mut tmp64: [f64; 256] = [0.0; 256];
+            let n_l = raw_pr.len();
+            let mut sum = 0.0f64;
+            for i in 0..n_l {
+                let t = (raw_pr[i].max(0.0) as f64).powf(inv);
+                tmp64[i] = t;
+                sum += t;
+            }
+            let denom = sum.max(1e-30);
+            pr_buf.clear();
+            for i in 0..n_l {
+                pr_buf.push((tmp64[i] / denom) as f32);
+            }
+            pr_buf.as_slice()
+        } else {
+            raw_pr
+        };
+        let q0_val = ((value as f64) - (fpu as f64)) as f32;
+        let start = self.edges.len() as u32;
+        let (fnode, fq): (f32, Vec<f32>) = if self.r50_k > 0.0 {
+            self.r50_factors(&self.nodes[id as usize].pos, &legal)
+        } else {
+            (1.0, Vec::new())
+        };
+        for (i, &code) in legal.iter().enumerate() {
+            let q = if fq.is_empty() { q0_val } else { q0_val * fq[i] };
+            self.edges.push(Edge {
+                code,
+                prior: pr_slice[i],
+                q0: q,
+                n: 0.0,
+                w: 0.0,
+                ws: 0.0,
+                w2: 0.0,
+                child: NONE,
+                vl_n: 0.0,
+                vl_w: 0.0,
+                path_rep: false,
+            });
+        }
+        let n = &mut self.nodes[id as usize];
+        n.edge_start = start;
+        n.edge_len = legal.len() as u32;
+        n.expanded = true;
+        n.pending = false;
+        n.slot = -1;
+        n.value = if fnode != 1.0 { value * fnode } else { value };
+        n.legal = legal;
+        n.anchor = true;
+        n.ply = 0;
+        n.corr = 0.0;
+        n.gd = 0.0;
+        n.gk = 0;
         Ok(())
     }
 
